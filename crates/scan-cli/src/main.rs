@@ -14,8 +14,7 @@ use std::process::ExitCode;
 use scan_core::limits::{MAX_KNOWN_BAD_HASHES, MAX_MODULE_BYTES};
 use scan_core::{KnownBadHashes, RULESET_VERSION, ScanError, scan, to_sarif};
 
-const USAGE: &str =
-    "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--output <path>] | --version";
+const USAGE: &str = "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--output <path>] | --version";
 
 /// JSON is the default and the complete record; SARIF is the same report
 /// rendered for code-scanning tools.
