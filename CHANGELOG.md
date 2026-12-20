@@ -4,6 +4,7 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- `feat(scan-cli)`: `--version` prints the crate version and `ruleset_version`.
 - Code of conduct and changelog.
 - README and CONTRIBUTING: removed dead community links.
 - `feat(scan)`: composite GitHub Action in `action/`. It downloads the named

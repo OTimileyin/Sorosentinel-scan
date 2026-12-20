@@ -11,10 +11,10 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 use scan_core::limits::{MAX_KNOWN_BAD_HASHES, MAX_MODULE_BYTES};
-use scan_core::{KnownBadHashes, ScanError, scan, to_sarif};
+use scan_core::{KnownBadHashes, RULESET_VERSION, ScanError, scan, to_sarif};
 
 const USAGE: &str =
-    "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif]";
+    "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] | --version";
 
 /// JSON is the default and the complete record; SARIF is the same report
 /// rendered for code-scanning tools.
@@ -79,6 +79,13 @@ fn parse(args: &[String]) -> Result<Options, ()> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!(
+            "sorosentinel-scan {} (ruleset_version {RULESET_VERSION})",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ExitCode::SUCCESS;
+    }
     let options = match parse(&args) {
         Ok(options) => options,
         Err(()) => {

@@ -228,3 +228,17 @@ fn test_cli_symlink_handling() {
     assert_eq!(stdout, "");
     assert_eq!(stderr.trim(), r#"{"error":"unreadable_input"}"#);
 }
+
+#[test]
+fn test_cli_version_output() {
+    let (code, stdout, stderr) = run(&["--version"], None);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "sorosentinel-scan {} (ruleset_version {})\n",
+            env!("CARGO_PKG_VERSION"),
+            scan_core::RULESET_VERSION
+        )
+    );
+}
