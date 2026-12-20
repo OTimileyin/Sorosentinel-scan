@@ -324,3 +324,25 @@ fn test_all_indicator_codes_have_sarif_metadata() {
         }
     }
 }
+
+#[test]
+fn test_sarif_artifact_uri_sanitization() {
+    let report = scan_bytes(&module(&[], &["hello"], &[SPEC]));
+    let value = run(&report);
+    let artifact = value["artifacts"][0]["location"]["uri"].as_str().unwrap();
+
+    let mut uris = vec![artifact];
+    for result in value["results"].as_array().unwrap() {
+        uris.push(
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                .as_str()
+                .unwrap(),
+        );
+    }
+    // A relative reference of hex digits plus the extension: no spaces, control
+    // characters, separators or dot segments, so nothing needs percent-encoding.
+    let stem = artifact.strip_suffix(".wasm").expect("a .wasm name");
+    assert_eq!(stem.len(), 64);
+    assert!(stem.chars().all(|c| c.is_ascii_hexdigit()), "{stem}");
+    assert!(uris.iter().all(|uri| *uri == artifact), "{uris:?}");
+}

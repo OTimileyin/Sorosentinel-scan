@@ -282,3 +282,22 @@ fn test_cli_output_file_on_success_and_error() {
         .count();
     assert_eq!(leftovers, 0);
 }
+
+/// The artifact URI is the module's hash, so nothing in a caller's path can
+/// reach the SARIF log.
+#[test]
+fn sarif_artifact_uri_ignores_spaces_dot_segments_and_unicode_in_the_path() {
+    let nested = scratch_dir().join("sarif paths").join("a b");
+    std::fs::create_dir_all(&nested).expect("nested dir");
+    std::fs::write(nested.join("módule ü.wasm"), EMPTY_MODULE).expect("write fixture");
+    let awkward = nested.join("..").join("a b").join("módule ü.wasm");
+
+    let log = stdout_json(&[awkward.to_str().unwrap(), "--format", "sarif"]);
+    let uri = log["runs"][0]["artifacts"][0]["location"]["uri"]
+        .as_str()
+        .expect("uri");
+    let hash = log["runs"][0]["artifacts"][0]["hashes"]["sha-256"]
+        .as_str()
+        .expect("hash");
+    assert_eq!(uri, format!("{hash}.wasm"));
+}
