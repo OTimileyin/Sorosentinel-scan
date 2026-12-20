@@ -108,6 +108,7 @@ cargo run -p scan-cli -- path/to/contract.wasm
 ```bash
 cargo run -p scan-cli -- path/to/contract.wasm                 # ScanReport JSON
 cargo run -p scan-cli -- path/to/contract.wasm --format sarif  # the same report as SARIF 2.1.0
+cargo run -p scan-cli -- path/to/contract.wasm --output report.json  # written whole or not at all
 ```
 
 JSON is the default. It is the complete record, and it is what Intel reads.

@@ -1,20 +1,21 @@
 //! `sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif]`
 //!
 //! Prints a ScanReport as JSON on stdout, or the same report as SARIF 2.1.0 with
-//! `--format sarif`. On failure prints {"error": "<code>"} on stderr and exits 1
+//! `--format sarif`; `--output <path>` writes it to a file instead. On failure prints {"error": "<code>"} on stderr and exits 1
 //! (Intel treats any error as unanalyzable); usage errors exit 2. No network
 //! access: Intel supplies the bytes.
 #![forbid(unsafe_code)]
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use scan_core::limits::{MAX_KNOWN_BAD_HASHES, MAX_MODULE_BYTES};
 use scan_core::{KnownBadHashes, RULESET_VERSION, ScanError, scan, to_sarif};
 
 const USAGE: &str =
-    "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] | --version";
+    "usage: sorosentinel-scan <file.wasm | -> [--known-bad-hashes <file>] [--format json|sarif] [--output <path>] | --version";
 
 /// JSON is the default and the complete record; SARIF is the same report
 /// rendered for code-scanning tools.
@@ -28,6 +29,7 @@ struct Options {
     input: String,
     hashes: Option<String>,
     format: Format,
+    output: Option<String>,
 }
 
 /// Rejects anything it does not understand: an unknown or repeated flag, a flag
@@ -38,6 +40,7 @@ fn parse(args: &[String]) -> Result<Options, ()> {
     let mut input: Option<&str> = None;
     let mut hashes: Option<&str> = None;
     let mut format: Option<Format> = None;
+    let mut output: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -46,6 +49,18 @@ fn parse(args: &[String]) -> Result<Options, ()> {
                     return Err(());
                 }
                 hashes = Some(args.get(i + 1).ok_or(())?);
+                i += 2;
+            }
+            "--output" => {
+                if output.is_some() {
+                    return Err(());
+                }
+                let value = args.get(i + 1).ok_or(())?;
+                // A flag or `-` here is a mistake, not a file name.
+                if value.starts_with('-') {
+                    return Err(());
+                }
+                output = Some(value);
                 i += 2;
             }
             "--format" => {
@@ -74,6 +89,7 @@ fn parse(args: &[String]) -> Result<Options, ()> {
         input: input.ok_or(())?.to_owned(),
         hashes: hashes.map(str::to_owned),
         format: format.unwrap_or(Format::Json),
+        output: output.map(str::to_owned),
     })
 }
 
@@ -93,11 +109,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(&options) {
-        Ok(output) => {
-            println!("{output}");
-            ExitCode::SUCCESS
+    let result = run(&options).and_then(|report| match &options.output {
+        None => {
+            println!("{report}");
+            Ok(())
         }
+        Some(path) => write_atomically(Path::new(path), &report),
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
             eprintln!("{}", serde_json::json!({ "error": code }));
             ExitCode::FAILURE
@@ -130,6 +150,25 @@ fn run(options: &Options) -> Result<String, &'static str> {
         Format::Json => serde_json::to_string(&report).map_err(|_| "serialize_failed"),
         Format::Sarif => serde_json::to_string(&to_sarif(&report)).map_err(|_| "serialize_failed"),
     }
+}
+
+/// Writes `report` to a sibling temporary file and renames it over `path`, so
+/// `path` is either untouched or complete.
+fn write_atomically(path: &Path, report: &str) -> Result<(), &'static str> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    // `create_new` never follows or overwrites something already at that name.
+    let mut file = File::create_new(&temporary).map_err(|_| "unwritable_output")?;
+    let written = writeln!(file, "{report}").and_then(|()| file.sync_all());
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(|_| {
+            // Best effort: the failure being reported matters more.
+            let _ = std::fs::remove_file(&temporary);
+            "unwritable_output"
+        })
 }
 
 /// Reads at most `cap` bytes; more than that is an error, never a truncated scan.

@@ -242,3 +242,43 @@ fn test_cli_version_output() {
         )
     );
 }
+
+#[test]
+fn test_cli_output_file_on_success_and_error() {
+    let dir = scratch_dir().join("output");
+    std::fs::create_dir_all(&dir).expect("output dir");
+    let good = fixture("output-good.wasm", EMPTY_MODULE);
+    let bad = fixture("output-bad.wasm", NOT_WASM);
+    let (good, bad) = (good.to_str().unwrap(), bad.to_str().unwrap());
+
+    for format in ["json", "sarif"] {
+        let path = dir.join(format!("report.{format}"));
+        let target = path.to_str().unwrap();
+        let args = [good, "--format", format, "--output", target];
+        let (code, stdout, stderr) = run(&args, None);
+        assert_eq!((code, stdout.as_str()), (0, ""), "{stderr}");
+        let written = std::fs::read_to_string(&path).expect("report written");
+        serde_json::from_str::<serde_json::Value>(&written).expect("complete JSON");
+
+        // A failed scan leaves an existing report alone and creates no new one.
+        let (code, _, _) = run(&[bad, "--output", target], None);
+        assert_eq!(code, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    }
+    let missing = dir.join("never.json");
+    let (code, _, _) = run(&[bad, "--output", missing.to_str().unwrap()], None);
+    assert_eq!(code, 1);
+    assert!(!missing.exists());
+
+    // A directory as the target fails at the rename and leaves no temporary.
+    let taken = dir.join("taken");
+    std::fs::create_dir_all(&taken).expect("taken dir");
+    let (code, _, stderr) = run(&[good, "--output", taken.to_str().unwrap()], None);
+    assert_eq!(code, 1);
+    assert_eq!(stderr.trim(), r#"{"error":"unwritable_output"}"#);
+    let leftovers = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().extension() == Some("tmp".as_ref()))
+        .count();
+    assert_eq!(leftovers, 0);
+}
