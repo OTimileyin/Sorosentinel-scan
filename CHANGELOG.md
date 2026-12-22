@@ -6,6 +6,11 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 - `feat(scan-cli)`: `--output <path>` writes the report atomically; a failed scan or write leaves no partial file.
 - `feat(scan-cli)`: `--version` prints the crate version and `ruleset_version`.
+- `feat(scan-cli)`: `--fail-on-indicator` for strict CI gating. The report is
+  printed as before, and the exit status is 3 when it lists at least one
+  indicator (0 when it lists none); errors still exit 1 and usage errors 2.
+  Without the flag the exit status is unchanged. `--help` (or `-h`) alone now
+  prints the usage, the flags and the exit statuses on stdout and exits 0.
 - Code of conduct and changelog.
 - README and CONTRIBUTING: removed dead community links.
 - `feat(scan)`: composite GitHub Action in `action/`. It downloads the named

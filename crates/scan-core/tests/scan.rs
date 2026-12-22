@@ -25,6 +25,17 @@ fn codes(bytes: &[u8]) -> Vec<&'static str> {
         .collect()
 }
 
+fn expected_not_checked(spec_absent: bool, env_meta_absent: bool) -> Vec<&'static str> {
+    let mut expected = NOT_CHECKED.to_vec();
+    if spec_absent {
+        expected.push("NC-SPEC-ABSENT");
+    }
+    if env_meta_absent {
+        expected.push("NC-ENVMETA-ABSENT");
+    }
+    expected
+}
+
 const SPEC: (&str, &[u8]) = ("contractspecv0", b"");
 
 #[test]
@@ -42,15 +53,23 @@ fn minimal_contract_reports_only_what_was_not_checked() {
 }
 
 #[test]
-fn missing_spec_section() {
+fn test_missing_spec_disclosed_in_not_checked() {
     let bytes = module(&[], &["hello"], &[]);
     assert_eq!(codes(&bytes), ["S-NO-SPEC"]);
-    assert!(
-        !scan(&bytes, &KnownBadHashes::default())
-            .unwrap()
-            .claimed_meta
-            .spec_present
-    );
+    let report = scan(&bytes, &KnownBadHashes::default()).unwrap();
+    assert!(!report.claimed_meta.spec_present);
+    assert!(report.not_checked.contains(&"NC-SPEC-ABSENT"));
+}
+
+#[test]
+fn test_missing_envmeta_disclosed_in_not_checked() {
+    let report = scan(
+        &module(&[], &["hello"], &[SPEC]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert_eq!(report.claimed_meta.protocol_version, None);
+    assert!(report.not_checked.contains(&"NC-ENVMETA-ABSENT"));
 }
 
 #[test]
@@ -219,6 +238,35 @@ fn an_unreadable_claim_is_absent_not_a_guess() {
         assert!(
             !r.indicators.iter().any(|i| i.code == "S-OLD-SDK"),
             "{customs:?}"
+        );
+    }
+}
+
+#[test]
+fn test_adversarial_rssdkver_strings() {
+    for version in [
+        "21.0.0-rc.1+build.99",
+        "999999999999999",
+        "not-a-semver-version",
+    ] {
+        let metadata = [
+            contract_meta_entry("rsver", "rustc-version"),
+            contract_meta_entry("rssdkver", version),
+        ]
+        .concat();
+        let report = scan(
+            &module(
+                &[],
+                &["f"],
+                &[(scan_core::meta::CONTRACT_META_SECTION, &metadata)],
+            ),
+            &KnownBadHashes::default(),
+        )
+        .unwrap();
+        assert_eq!(report.claimed_meta.sdk_version.as_deref(), Some(version));
+        assert_eq!(
+            serde_json::to_value(report).unwrap()["claimed_meta"]["sdk_version"],
+            version
         );
     }
 }
@@ -509,6 +557,103 @@ fn never_panics_on_byte_mutations() {
     assert!(ok > 0);
 }
 
+/// A minimal deterministic xorshift64 PRNG so the 1,000 mutated inputs are
+/// identical on every run without pulling in a `rand` dependency.
+struct Prng(u64);
+
+impl Prng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        assert!(n > 0, "range must be non-empty");
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Flip one bit of a single byte.
+fn mutate_bit_flip(base: &[u8], rng: &mut Prng) -> Vec<u8> {
+    let mut m = base.to_vec();
+    if m.is_empty() {
+        return m;
+    }
+    let i = rng.below(m.len());
+    m[i] ^= 1u8 << rng.below(8);
+    m
+}
+
+/// Cut the module at a random length.
+fn mutate_truncate(base: &[u8], rng: &mut Prng) -> Vec<u8> {
+    base[..rng.below(base.len() + 1)].to_vec()
+}
+
+/// Join a random prefix and suffix (dropping a middle chunk) and append a short
+/// deterministic tail, so the result is a real rearrangement of the input.
+fn mutate_splice(base: &[u8], rng: &mut Prng) -> Vec<u8> {
+    let cut = rng.below(base.len() + 1);
+    let (head, tail) = base.split_at(cut);
+    let skip = rng.below(tail.len() + 1);
+    let mut m = Vec::with_capacity(head.len() + (tail.len() - skip) + 4);
+    m.extend_from_slice(head);
+    m.extend_from_slice(&tail[skip..]);
+    for _ in 0..rng.below(5) {
+        m.push(rng.below(256) as u8);
+    }
+    m
+}
+
+#[test]
+fn test_deterministic_mutation_no_panics() {
+    // 1,000 deterministic PRNG-driven mutations (bit flips, truncations and
+    // splices) of a valid module. A panic anywhere below fails the test; a
+    // malformed input must come back as `Err`, never unwind.
+    let base = module(
+        &[("l", "6"), ("l", "0"), ("d", "_"), ("x", "1")],
+        &["transfer", "balance", "approve", "invoke"],
+        &[SPEC],
+    );
+    assert!(scan(&base, &KnownBadHashes::default()).is_ok());
+
+    let start = std::time::Instant::now();
+    let mut rng = Prng(0x9E37_79B9_7F4A_7C15);
+    let mut stayed_valid = 0usize;
+    for _ in 0..1_000 {
+        let mutated = match rng.below(3) {
+            0 => mutate_bit_flip(&base, &mut rng),
+            1 => mutate_truncate(&base, &mut rng),
+            _ => mutate_splice(&base, &mut rng),
+        };
+        if scan(&mutated, &KnownBadHashes::default()).is_ok() {
+            stayed_valid += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+
+    // Some mutations keep the module valid and some corrupt it, so both the
+    // accept and reject paths are exercised; 100% either way means the base
+    // module is degenerate.
+    assert!(
+        stayed_valid > 0 && stayed_valid < 1_000,
+        "only {stayed_valid} of 1,000 mutations stayed valid"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "mutation sweep took {elapsed:?} (budget: <2s)"
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "mutation sweep took {elapsed:?} (debug budget: <5s)"
+    );
+}
+
 /// Inputs shorter than the 8-byte preamble must reach a typed error rather than
 /// a panic or a half-read module. The control matters as much as the rejections:
 /// without a module that does parse, a fixture that never worked in the first
@@ -561,6 +706,113 @@ fn test_unsupported_wasm_version() {
         );
     }
 }
+// ---- #161 wasm_sha256 format and vector ----
+
+#[test]
+fn test_wasm_sha256_vector() {
+    // Known test vector: SHA-256 of the 8-byte empty core module preamble.
+    let empty = b"\0asm\x01\0\0\0";
+    let expected_empty = "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476";
+    let r = scan(empty, &KnownBadHashes::default()).unwrap();
+    assert_eq!(r.wasm_sha256, expected_empty);
+
+    let fixtures: Vec<(&str, Vec<u8>)> = vec![
+        ("empty module", empty.to_vec()),
+        ("contract fixture", module(&[("l", "6")], &["f"], &[SPEC])),
+        ("realistic 200KB module", realistic_200kb_module()),
+    ];
+    for (label, bytes) in fixtures {
+        let report =
+            scan(&bytes, &KnownBadHashes::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let got = &report.wasm_sha256;
+        assert_eq!(got.len(), 64, "{label}: wrong length");
+        assert!(
+            got.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{label}: {got:?} is not 64 lowercase hex chars"
+        );
+        assert_eq!(sha256_hex(&bytes), *got, "{label}: wrong SHA-256");
+    }
+}
+
+// ---- #162 not_checked is always present ----
+
+#[test]
+fn test_not_checked_always_non_empty() {
+    let old_claim = env_meta(0, 20, 0);
+    let sep41_deviation: Vec<u8> = ["allowance", "approve", "balance"]
+        .iter()
+        .flat_map(|name| spec_function(name))
+        .collect();
+    let known_bad_bytes = module(&[("l", "6")], &[], &[SPEC]);
+    let sha = scan(&known_bad_bytes, &KnownBadHashes::default())
+        .unwrap()
+        .wasm_sha256;
+    let known_bad = KnownBadHashes::parse(&sha).unwrap();
+
+    let fixtures: Vec<(&str, Vec<u8>, KnownBadHashes)> = vec![
+        (
+            "minimal contract",
+            module(&[], &["hello"], &[SPEC]),
+            KnownBadHashes::default(),
+        ),
+        (
+            "missing spec",
+            module(&[], &["hello"], &[]),
+            KnownBadHashes::default(),
+        ),
+        (
+            "all indicators",
+            module(
+                &[("l", "6"), ("l", "3"), ("d", "_"), ("p", "1")],
+                &["f"],
+                &[(ENVMETA, old_claim.as_slice()), SPEC],
+            ),
+            KnownBadHashes::default(),
+        ),
+        (
+            "SEP-41 deviation",
+            module(&[], &[], &[("contractspecv0", sep41_deviation.as_slice())]),
+            KnownBadHashes::default(),
+        ),
+        ("known-bad hash", known_bad_bytes, known_bad),
+        (
+            "indirect dispatch",
+            module_dispatch(&[("d", "_")], Dispatch::CallIndirect),
+            KnownBadHashes::default(),
+        ),
+        (
+            "realistic 200KB module",
+            realistic_200kb_module(),
+            KnownBadHashes::default(),
+        ),
+    ];
+
+    for (label, bytes, hashes) in fixtures {
+        let report = scan(&bytes, &hashes).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(
+            !report.not_checked.is_empty(),
+            "{label}: not_checked must never be empty"
+        );
+        assert!(
+            report.not_checked.contains(&"NC-RUNTIME-BEHAVIOR"),
+            "{label}: missing static-analysis-only disclosure: {:?}",
+            report.not_checked
+        );
+        assert!(
+            report.not_checked.contains(&"NC-SOURCE-CODE"),
+            "{label}: missing source-code disclosure: {:?}",
+            report.not_checked
+        );
+        assert_eq!(report.not_checked, NOT_CHECKED.to_vec(), "{label}");
+
+        let json = serde_json::to_value(&report).unwrap();
+        let disclosed = json["not_checked"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label}: not_checked missing from JSON"));
+        assert!(!disclosed.is_empty(), "{label}: JSON not_checked is empty");
+    }
+}
+
 // ---- parse and indicator contract tests ----
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -613,6 +865,8 @@ fn test_no_imports_no_exports_wasm() {
             "NC-SEP41-CONFORMANCE",
             "NC-SOURCE-CODE",
             "NC-UPGRADE-AUTHORITY",
+            "NC-SPEC-ABSENT",
+            "NC-ENVMETA-ABSENT",
         ]
     );
     assert!(!r.claimed_meta.spec_present);
@@ -655,6 +909,13 @@ fn xdr_string(s: &str, out: &mut Vec<u8>) {
     out.extend(std::iter::repeat_n(0u8, (4 - s.len() % 4) % 4));
 }
 
+fn contract_meta_entry(key: &str, value: &str) -> Vec<u8> {
+    let mut entry = 0u32.to_be_bytes().to_vec();
+    xdr_string(key, &mut entry);
+    xdr_string(value, &mut entry);
+    entry
+}
+
 /// One `SCSpecFunctionV0` entry with no inputs and no outputs.
 fn spec_function(name: &str) -> Vec<u8> {
     let mut b = Vec::new();
@@ -664,6 +925,35 @@ fn spec_function(name: &str) -> Vec<u8> {
     b.extend(0u32.to_be_bytes()); // no inputs
     b.extend(0u32.to_be_bytes()); // no outputs
     b
+}
+
+fn spec_event_v0(name: &str) -> Vec<u8> {
+    let mut b = 5u32.to_be_bytes().to_vec(); // SC_SPEC_ENTRY_EVENT_V0
+    xdr_string("", &mut b); // doc
+    xdr_string("", &mut b); // lib
+    xdr_string(name, &mut b);
+    b.extend(1u32.to_be_bytes()); // one topic
+    xdr_string("changed", &mut b);
+    b.extend(1u32.to_be_bytes()); // one parameter
+    xdr_string("", &mut b); // doc
+    xdr_string("who", &mut b);
+    b.extend(19u32.to_be_bytes()); // SC_SPEC_TYPE_ADDRESS
+    b.extend(0u32.to_be_bytes()); // SC_SPEC_EVENT_PARAM_LOCATION_EVENT
+    b.extend(0u32.to_be_bytes()); // SC_SPEC_EVENT_DATA_FORMAT_SINGLE_VALUE
+    b
+}
+
+#[test]
+fn test_spec_event_v0_entries() {
+    let spec = [spec_function("invoke"), spec_event_v0("Changed")].concat();
+    assert_eq!(
+        scan_core::spec::signatures(&[spec]),
+        Some(vec![scan_core::spec::FunctionSig {
+            name: "invoke".to_owned(),
+            inputs: Vec::new(),
+            output: None,
+        }])
+    );
 }
 
 fn blocked_terms() -> Vec<String> {
@@ -803,7 +1093,7 @@ fn test_indicator_descriptions_pass_blocklist() {
         .flat_map(|name| spec_function(name))
         .collect();
     let report_b = scan(
-        &module(&[], &[], &[("contractspecv0", spec.as_slice())]),
+        &module(&[], &["mint"], &[("contractspecv0", spec.as_slice())]),
         &KnownBadHashes::default(),
     )
     .unwrap();
@@ -843,8 +1133,10 @@ fn test_indicator_descriptions_pass_blocklist() {
             "S-KNOWN-BAD-HASH",
             "S-NO-SPEC",
             "S-OLD-SDK",
+            "S-SEP41-ADMIN-EXPORTS",
             "S-SEP41-DEVIATION",
             "S-SEP41-NO-EVENTS",
+            "S-SPEC-EXPORT-MISMATCH",
             "S-UPGRADEABLE",
             "S-USES-PRNG",
         ]
@@ -1010,7 +1302,7 @@ fn test_empty_valid_wasm_module() {
         "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
     );
     assert_eq!(r.ruleset_version, RULESET_VERSION);
-    assert_eq!(r.not_checked, scan_core::report::NOT_CHECKED);
+    assert_eq!(r.not_checked, expected_not_checked(true, true));
     assert_eq!(codes(&bytes), ["S-NO-SPEC"]);
     assert!(!r.claimed_meta.spec_present);
     assert_eq!(r.claimed_meta.protocol_version, None);
@@ -1136,6 +1428,11 @@ fn storage(memories: &[Limits], tables: &[Limits]) -> Vec<u8> {
 fn retained(module: &Module) -> usize {
     module.spec_bodies.iter().map(Vec::len).sum::<usize>()
         + module.env_meta_bodies.iter().map(Vec::len).sum::<usize>()
+        + module
+            .contract_meta_bodies
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
 }
 
 #[test]
@@ -1171,7 +1468,7 @@ fn test_multi_memory_and_table_wasm() {
         let r = scan(&bytes, &KnownBadHashes::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(r.indicators, base.indicators, "{label}");
         assert_eq!(r.claimed_meta, base.claimed_meta, "{label}");
-        assert_eq!(r.not_checked, NOT_CHECKED.to_vec(), "{label}");
+        assert_eq!(r.not_checked, expected_not_checked(true, true), "{label}");
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             serde_json::to_string(&scan(&bytes, &KnownBadHashes::default()).unwrap()).unwrap(),
@@ -1335,7 +1632,7 @@ fn test_custom_section_size_cap() {
         r.indicators.is_empty(),
         "no S-NO-SPEC, and nothing invented"
     );
-    assert_eq!(r.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(r.not_checked, expected_not_checked(false, true));
     let parsed = parse(&bytes).unwrap();
     assert_eq!(parsed.spec_bodies, vec![Vec::<u8>::new()]);
     assert_eq!(retained(&parsed), 0);
@@ -1481,7 +1778,11 @@ fn test_non_soroban_host_imports() {
     // the report stays silent about capabilities the module did not claim.
     let r = scan(&bytes, &KnownBadHashes::default()).unwrap();
     assert!(r.indicators.is_empty(), "{:?}", r.indicators);
-    assert_eq!(r.not_checked.len(), 6, "not_checked is never trimmed");
+    assert_eq!(
+        r.not_checked.len(),
+        expected_not_checked(false, true).len(),
+        "not_checked is never trimmed"
+    );
 
     // Mixed imports: the Soroban call import is still detected next to a foreign one.
     assert_eq!(
@@ -1713,7 +2014,11 @@ fn test_empty_custom_sections() {
         .collect();
     assert_eq!(
         codes(&module(&[], &["f"], &[("contractspecv0", &tokenish)])),
-        ["S-SEP41-DEVIATION", "S-SEP41-NO-EVENTS"],
+        [
+            "S-SEP41-DEVIATION",
+            "S-SEP41-NO-EVENTS",
+            "S-SPEC-EXPORT-MISMATCH"
+        ],
     );
     assert!(codes(&module(&[], &["f"], &[SPEC])).is_empty());
 }
@@ -1757,7 +2062,7 @@ fn test_creates_contracts_indicator() {
         fired[0].facts.is_empty(),
         "the code is the whole claim in this ruleset",
     );
-    assert_eq!(r.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(r.not_checked, expected_not_checked(false, true));
 
     // Negative fixtures: reading and replacing are not creating, and a
     // matching code in a foreign module or with extra digits does not match.
@@ -1869,7 +2174,7 @@ fn test_missing_auth_import_matrix() {
     assert_eq!(
         codes(&module(
             &[("l", "_")],
-            &["f"],
+            &["require_auth"],
             &[("contractspecv0", &claimed)],
         )),
         ["S-NO-AUTH-CHECK"],
@@ -2075,7 +2380,7 @@ fn test_upgradeable_indicator_positive_and_negative() {
         "{:?}",
         report.not_checked
     );
-    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(report.not_checked, expected_not_checked(false, true));
 
     // Negative fixtures: no imports, neighbouring `ledger` codes, foreign module
     // with the same function code, and extra-digit variants must not trigger it.
@@ -2103,7 +2408,12 @@ fn test_upgradeable_indicator_positive_and_negative() {
     // not a host import, so it must not trigger S-UPGRADEABLE.
     let claimed = spec_function("update_current_contract_wasm");
     assert!(
-        codes(&module(&[], &["upgrade"], &[("contractspecv0", &claimed)])).is_empty(),
+        codes(&module(
+            &[],
+            &["update_current_contract_wasm"],
+            &[("contractspecv0", &claimed)]
+        ))
+        .is_empty(),
         "spec claim alone must not trigger S-UPGRADEABLE"
     );
 }
@@ -2449,7 +2759,7 @@ fn test_upload_contract_wasm_import() {
         report.indicators[0].informational,
         "never raises a level alone"
     );
-    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(report.not_checked, expected_not_checked(false, true));
 
     // Combined with other contract-deployment imports, it still reports one
     // deduplicated S-CREATES-CONTRACTS capability.
@@ -2951,7 +3261,7 @@ fn test_declared_uncalled_import_behavior() {
         ["S-UPGRADEABLE"]
     );
     assert!(report.indicators[0].informational);
-    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+    assert_eq!(report.not_checked, expected_not_checked(false, true));
     assert!(report.not_checked.contains(&"NC-RUNTIME-BEHAVIOR"));
     assert!(report.not_checked.contains(&"NC-UPGRADE-AUTHORITY"));
 }
@@ -2989,4 +3299,99 @@ fn test_compact_soroban_host_import_codes() {
             "({module:?}, {field:?}) must be unmapped"
         );
     }
+}
+
+#[test]
+fn test_hidden_wasm_exports_absent_from_spec() {
+    let spec = spec_function("invoke");
+    let known = KnownBadHashes::default();
+    let clean = module(
+        &[],
+        &["invoke", "_", "__constructor", "__check_auth", "memory"],
+        &[("contractspecv0", &spec)],
+    );
+    assert!(
+        !scan(&clean, &known)
+            .unwrap()
+            .indicators
+            .iter()
+            .any(|i| i.code == "S-SPEC-EXPORT-MISMATCH")
+    );
+    let bytes = module(
+        &[],
+        &["invoke", "mint", "_private"],
+        &[("contractspecv0", &spec)],
+    );
+    let r = scan(&bytes, &known).unwrap();
+    let i = r
+        .indicators
+        .iter()
+        .find(|i| i.code == "S-SPEC-EXPORT-MISMATCH")
+        .expect("hidden exports must be reported");
+    assert!(i.informational);
+    assert_eq!(i.facts["wasm_only_function_count"], "2");
+    assert_eq!(i.facts["wasm_only_names_hex"], "5f70726976617465,6d696e74");
+    assert_eq!(i.facts["spec_only_function_count"], "0");
+    assert_eq!(scan(&bytes, &known).unwrap(), r);
+    assert_eq!(r.not_checked, NOT_CHECKED);
+    for customs in [
+        vec![],
+        vec![("contractspecv0", &b""[..])],
+        vec![("contractspecv0", &b"invalid"[..])],
+        vec![
+            ("contractspecv0", spec.as_slice()),
+            ("contractspecv0", spec.as_slice()),
+        ],
+    ] {
+        let r = scan(&module(&[], &["invoke", "mint"], &customs), &known).unwrap();
+        assert!(
+            !r.indicators
+                .iter()
+                .any(|i| i.code == "S-SPEC-EXPORT-MISMATCH"),
+            "unreadable claims cannot be compared"
+        );
+    }
+}
+
+#[test]
+fn export_mismatch_names_are_bounded_encoded_and_order_independent() {
+    let spec = spec_function("invoke");
+    let long = "z".repeat(200);
+    let names = [
+        "invoke",
+        "alpha",
+        "b\u{202e}<tag>",
+        "safe",
+        long.as_str(),
+        "mint",
+    ];
+    let first = scan(
+        &module(&[], &names, &[("contractspecv0", &spec)]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    let mut reversed = names;
+    reversed.reverse();
+    let second = scan(
+        &module(&[], &reversed, &[("contractspecv0", &spec)]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    let find = |r: &scan_core::ScanReport| {
+        r.indicators
+            .iter()
+            .find(|i| i.code == "S-SPEC-EXPORT-MISMATCH")
+            .cloned()
+            .unwrap()
+    };
+    let i = find(&first);
+    assert_eq!(i, find(&second));
+    assert_eq!(i.facts["wasm_only_function_count"], "5");
+    for value in i.facts.values() {
+        assert!(value.len() <= 512);
+        assert!(value.is_ascii());
+        assert!(!value.contains("safe"));
+        assert!(!value.contains('<'));
+    }
+    assert_eq!(i.facts["wasm_only_names_hex"].split(',').count(), 3);
 }

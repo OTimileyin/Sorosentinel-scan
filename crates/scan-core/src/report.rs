@@ -33,6 +33,9 @@ pub struct Indicator {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClaimedMeta {
     pub spec_present: bool,
+    /// The raw SDK-version string claimed in `contractmetav0`, if readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdk_version: Option<String>,
     /// The protocol version the module claims to target. Omitted when the
     /// module made no readable claim, which is not the same as claiming zero.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,22 +140,33 @@ pub fn scan_with_limits(
     let functions = crate::spec::signatures(&module.spec_bodies);
     let token_like = functions.as_deref().is_some_and(crate::spec::is_token_like);
     let sep41 = functions.as_deref().and_then(crate::spec::sep41_claim);
+    let spec_present = module.has_custom_section(SPEC_SECTION);
+    let env_meta_present = module.has_custom_section(crate::meta::ENV_META_SECTION);
+    let mut not_checked = NOT_CHECKED.to_vec();
+    if !spec_present {
+        not_checked.push("NC-SPEC-ABSENT");
+    }
+    if !env_meta_present {
+        not_checked.push("NC-ENVMETA-ABSENT");
+    }
     let indicators = detect(
         &module,
         known_bad.contains(&wasm_sha256),
         claim,
         sep41.as_ref(),
         token_like,
+        functions.as_deref(),
     );
     Ok(ScanReport {
         claimed_meta: ClaimedMeta {
-            spec_present: module.has_custom_section(SPEC_SECTION),
+            spec_present,
+            sdk_version: crate::meta::sdk_version(&module.contract_meta_bodies),
             protocol_version: claim.map(|c| c.protocol),
         },
         wasm_sha256,
         ruleset_version: RULESET_VERSION,
         indicators,
-        not_checked: NOT_CHECKED.to_vec(),
+        not_checked,
         metrics: ScanMetrics {
             wasm_bytes: module.wasm_bytes,
             section_count: module.section_count,

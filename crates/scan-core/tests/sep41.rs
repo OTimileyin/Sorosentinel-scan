@@ -536,13 +536,164 @@ fn facts_never_carry_a_name_that_is_not_an_interface_name() {
 }
 
 #[test]
+fn test_sep41_fully_compliant_no_deviation() {
+    // All ten TokenInterface functions with matching signatures: no SEP-41
+    // deviation indicator, and no other SEP-41 indicator either.
+    let r = scan(
+        &module(&[("x", "1")], &[], &[(SPEC, &conforming_token())]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert!(
+        deviation(&r).is_none(),
+        "indicators: {:?}",
+        r.indicators.iter().map(|i| i.code).collect::<Vec<_>>()
+    );
+    assert!(
+        r.indicators.iter().all(|i| !i.code.starts_with("S-SEP41")),
+        "indicators: {:?}",
+        r.indicators.iter().map(|i| i.code).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_sep41_missing_methods() {
+    // transfer + balance + decimals only: the three token names clear the
+    // token-likeness floor, and the seven absent interface names are reported.
+    let address = {
+        let mut v = Vec::new();
+        plain(19, &mut v);
+        v
+    };
+    let muxed = {
+        let mut v = Vec::new();
+        plain(20, &mut v);
+        v
+    };
+    let i128 = {
+        let mut v = Vec::new();
+        plain(11, &mut v);
+        v
+    };
+    let u32_ = {
+        let mut v = Vec::new();
+        plain(4, &mut v);
+        v
+    };
+    let mut spec = Vec::new();
+    spec.extend(function("transfer", &[&address, &muxed, &i128], None));
+    spec.extend(function("balance", &[&address], Some(&i128)));
+    spec.extend(function("decimals", &[], Some(&u32_)));
+
+    let r = report_of(&spec);
+    let d = deviation(&r).expect("deviation reported");
+    assert_eq!(d.facts["declared_interface_functions"], "3");
+    assert_eq!(d.facts["deviating_function_count"], "0");
+    assert_eq!(d.facts["missing_function_count"], "7");
+    assert_eq!(
+        d.facts["missing_functions"],
+        "allowance,approve,burn,burn_from,name,symbol,transfer_from"
+    );
+
+    // A non-token contract declares none of the ten interface names.
+    let mut non_token = Vec::new();
+    non_token.extend(function("withdraw", &[&address], None));
+    assert!(
+        deviation(&report_of(&non_token)).is_none(),
+        "non-token must not trigger SEP-41 check"
+    );
+}
+
+#[test]
+fn test_sep41_arity_mismatch() {
+    // `approve` with 3 parameters instead of 4, `transfer` with 2 instead of 3.
+    let address = {
+        let mut v = Vec::new();
+        plain(19, &mut v);
+        v
+    };
+    let i128 = {
+        let mut v = Vec::new();
+        plain(11, &mut v);
+        v
+    };
+    let u32_ = {
+        let mut v = Vec::new();
+        plain(4, &mut v);
+        v
+    };
+    let mut spec = Vec::new();
+    spec.extend(function("approve", &[&address, &address, &i128], None));
+    spec.extend(function("balance", &[&address], Some(&i128)));
+    spec.extend(function("decimals", &[], Some(&u32_)));
+    spec.extend(function("transfer", &[&address, &i128], None));
+
+    let r = report_of(&spec);
+    let d = deviation(&r).expect("deviation reported");
+    assert_eq!(d.facts["deviating_function_count"], "2");
+    assert_eq!(
+        d.facts["deviating_functions"],
+        "approve: expected fn(Address, Address, I128, U32) -> void, reads fn(Address, Address, I128) -> void; \
+         transfer: expected fn(Address, MuxedAddress, I128) -> void, reads fn(Address, I128) -> void"
+    );
+}
+
+#[test]
+fn test_sep41_return_type_deviation() {
+    // `decimals() -> String` and `balance() -> u32` deviate from SEP-41's
+    // `decimals() -> U32` and `balance() -> I128`.
+    let address = {
+        let mut v = Vec::new();
+        plain(19, &mut v);
+        v
+    };
+    let muxed = {
+        let mut v = Vec::new();
+        plain(20, &mut v);
+        v
+    };
+    let i128 = {
+        let mut v = Vec::new();
+        plain(11, &mut v);
+        v
+    };
+    let u32_ = {
+        let mut v = Vec::new();
+        plain(4, &mut v);
+        v
+    };
+    let string_ = {
+        let mut v = Vec::new();
+        plain(16, &mut v);
+        v
+    };
+    let mut spec = Vec::new();
+    spec.extend(function("balance", &[&address], Some(&u32_)));
+    spec.extend(function("decimals", &[], Some(&string_)));
+    spec.extend(function("transfer", &[&address, &muxed, &i128], None));
+
+    let r = report_of(&spec);
+    let d = deviation(&r).expect("deviation reported");
+    assert_eq!(d.facts["deviating_function_count"], "2");
+    assert_eq!(
+        d.facts["deviating_functions"],
+        "balance: expected fn(Address) -> I128, reads fn(Address) -> U32; \
+         decimals: expected fn() -> U32, reads fn() -> String"
+    );
+}
+
+#[test]
 fn test_contract_event_import_extraction() {
     let spec = conforming_token();
+    let exports: Vec<&str> = scan_core::spec::SEP41
+        .iter()
+        .map(|(name, _, _)| *name)
+        .collect();
 
     // Conforming SEP-41 contract importing `context.contract_event` ("x", "1")
     // emits no event-missing indicator.
     let with_event = scan(
-        &module(&[("x", "1")], &[], &[(SPEC, &spec)]),
+        &module(&[("x", "1")], &exports, &[(SPEC, &spec)]),
         &KnownBadHashes::default(),
     )
     .unwrap();
@@ -574,5 +725,141 @@ fn test_contract_event_import_extraction() {
             .indicators
             .iter()
             .any(|i| i.code == "S-SEP41-NO-EVENTS")
+    );
+}
+
+#[test]
+fn test_sep41_spec_claims_missing_wasm_export() {
+    let spec = conforming_token();
+    let exports: Vec<&str> = scan_core::spec::SEP41
+        .iter()
+        .map(|(name, _, _)| *name)
+        .collect();
+    let complete = scan(
+        &module(&[], &exports, &[(SPEC, &spec)]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert!(
+        !complete
+            .indicators
+            .iter()
+            .any(|i| i.code == "S-SPEC-EXPORT-MISMATCH")
+    );
+    let missing: Vec<&str> = exports
+        .iter()
+        .copied()
+        .filter(|name| *name != "transfer")
+        .collect();
+    let r = scan(
+        &module(&[], &missing, &[(SPEC, &spec)]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    let i = r
+        .indicators
+        .iter()
+        .find(|i| i.code == "S-SPEC-EXPORT-MISMATCH")
+        .expect("missing transfer must be reported");
+    assert!(i.informational);
+    assert_eq!(i.facts["spec_only_function_count"], "1");
+    assert_eq!(i.facts["spec_only_names_hex"], "7472616e73666572");
+    assert_eq!(i.facts["wasm_only_function_count"], "0");
+    assert_eq!(r.not_checked, scan_core::report::NOT_CHECKED);
+}
+
+#[test]
+fn test_sep41_non_token_no_false_positive() {
+    for name in ["name", "balance"] {
+        let spec = function(name, &[], None);
+        let r = scan(
+            &module(&[], &[name], &[(SPEC, &spec)]),
+            &KnownBadHashes::default(),
+        )
+        .unwrap();
+        assert!(
+            deviation(&r).is_none(),
+            "ordinary export {name} must not claim a token"
+        );
+        assert!(
+            !r.indicators
+                .iter()
+                .any(|i| i.code == "S-SEP41-ADMIN-EXPORTS" || i.code == "S-SPEC-EXPORT-MISMATCH")
+        );
+        assert_eq!(r.not_checked, scan_core::report::NOT_CHECKED);
+    }
+}
+
+#[test]
+fn test_sep41_admin_export_surface() {
+    let token = conforming_token();
+    let token_names: Vec<&str> = scan_core::spec::SEP41
+        .iter()
+        .map(|(name, _, _)| *name)
+        .collect();
+    for names in [
+        vec![],
+        vec!["mint"],
+        vec!["set_admin", "mint", "clawback", "set_authorized"],
+    ] {
+        let mut spec = token.clone();
+        let mut exports = token_names.clone();
+        for name in &names {
+            spec.extend(function(name, &[], None));
+            exports.push(name);
+        }
+        let r = scan(
+            &module(&[], &exports, &[(SPEC, &spec)]),
+            &KnownBadHashes::default(),
+        )
+        .unwrap();
+        let i = r
+            .indicators
+            .iter()
+            .find(|i| i.code == "S-SEP41-ADMIN-EXPORTS");
+        if names.is_empty() {
+            assert!(i.is_none());
+        } else {
+            let i = i.expect("admin exports must be reported");
+            assert!(i.informational);
+            let mut expected = names.clone();
+            expected.sort_unstable();
+            assert_eq!(i.facts["admin_exports"], expected.join(","));
+            assert_eq!(i.facts["admin_export_count"], names.len().to_string());
+        }
+        assert!(
+            deviation(&r).is_none(),
+            "admin functions are optional, not interface deviations"
+        );
+        assert_eq!(r.not_checked, scan_core::report::NOT_CHECKED);
+    }
+    // A claimed admin method that is absent from bytecode is not a capability.
+    let mut spec = token.clone();
+    spec.extend(function("mint", &[], None));
+    let r = scan(
+        &module(&[], &token_names, &[(SPEC, &spec)]),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    assert!(
+        !r.indicators
+            .iter()
+            .any(|i| i.code == "S-SEP41-ADMIN-EXPORTS")
+    );
+    // The actual token exports still disclose the capability without a readable spec.
+    let mut exports = token_names;
+    exports.push("mint");
+    let r = scan(&module(&[], &exports, &[]), &KnownBadHashes::default()).unwrap();
+    assert!(
+        r.indicators
+            .iter()
+            .any(|i| i.code == "S-SEP41-ADMIN-EXPORTS")
+    );
+    // An unrelated contract with only an admin-named method is not a token.
+    let r = scan(&module(&[], &["mint"], &[]), &KnownBadHashes::default()).unwrap();
+    assert!(
+        !r.indicators
+            .iter()
+            .any(|i| i.code == "S-SEP41-ADMIN-EXPORTS")
     );
 }

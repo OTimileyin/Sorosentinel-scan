@@ -14,6 +14,9 @@ pub const MAX_KNOWN_BAD_HASHES: usize = 1_000_000;
 pub const MAX_ENV_META_BYTES: usize = 128;
 /// A claim is only read when exactly this many sections carry it.
 pub const MAX_ENV_META_SECTIONS: usize = 2;
+/// `contractmetav0` carries bounded XDR key/value claims, including `rssdkver`.
+pub const MAX_CONTRACT_META_BYTES: usize = 4096;
+pub const MAX_CONTRACT_META_SECTIONS: usize = 16;
 /// Retained size of one `contractspecv0` body. Measured 2026-10-29 across the
 /// 61 distinct contract modules deployed in 6000 testnet ledgers: the largest
 /// body was 28,056 bytes. This leaves room for a full token spec and stays

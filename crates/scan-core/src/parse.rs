@@ -5,15 +5,16 @@ use wasmparser::{
 };
 
 use crate::limits::{
-    MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_SPEC_BYTES, MAX_SPEC_SECTIONS, ScanLimits,
+    MAX_CONTRACT_META_BYTES, MAX_CONTRACT_META_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS,
+    MAX_SPEC_BYTES, MAX_SPEC_SECTIONS, ScanLimits,
 };
-use crate::meta::ENV_META_SECTION;
+use crate::meta::{CONTRACT_META_SECTION, ENV_META_SECTION};
 use crate::report::ScanError;
 use crate::spec::SPEC_SECTION;
 
 /// What the detectors need from a module. Custom-section contents are claims
-/// made by the module's author and are not interpreted here; the bytes of one
-/// section are retained for `crate::meta` and `crate::spec` to read.
+/// made by the module's author; selected metadata/spec bytes are retained for
+/// `crate::meta` and `crate::spec` to read.
 #[derive(Debug, Default)]
 pub struct Module {
     /// Function imports as (module, name).
@@ -24,6 +25,8 @@ pub struct Module {
     /// An oversized body is kept as empty so it can never look like one
     /// readable claim.
     pub env_meta_bodies: Vec<Vec<u8>>,
+    /// Each `contractmetav0` body seen, under the same retained-size policy.
+    pub contract_meta_bodies: Vec<Vec<u8>>,
     /// Each `contractspecv0` body seen, under the same rule: oversized is
     /// kept as empty, because an unreadable spec must not read as no functions.
     pub spec_bodies: Vec<Vec<u8>>,
@@ -134,6 +137,13 @@ pub fn parse_with_limits(bytes: &[u8], limits: &ScanLimits) -> Result<Module, Sc
                     let retain = data.len() <= MAX_ENV_META_BYTES
                         && m.env_meta_bodies.len() < MAX_ENV_META_SECTIONS;
                     m.env_meta_bodies
+                        .push(if retain { data.to_vec() } else { Vec::new() });
+                }
+                if name == CONTRACT_META_SECTION {
+                    let data = reader.data();
+                    let retain = data.len() <= MAX_CONTRACT_META_BYTES
+                        && m.contract_meta_bodies.len() < MAX_CONTRACT_META_SECTIONS;
+                    m.contract_meta_bodies
                         .push(if retain { data.to_vec() } else { Vec::new() });
                 }
                 if name == SPEC_SECTION {

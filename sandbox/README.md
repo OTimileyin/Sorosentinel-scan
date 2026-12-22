@@ -128,3 +128,57 @@ docker run $O --security-opt seccomp=sandbox/seccomp.json alpine:3.21 ls -l /etc
 
 Adding only `writev` (busybox's output path) to a copy of the profile,
 `uname -m` prints nothing; adding `writev` and `uname` prints `aarch64`.
+
+## Testing run.sh
+
+The isolation contract is checked two ways:
+
+- **Automated, no daemon.** `make verify` runs
+  `crates/scan-cli/tests/sandbox.rs`, which reads `run.sh` and `Dockerfile` as
+  text and asserts the flags the README promises: `--network none`,
+  `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, an
+  attached `seccomp` profile, a non-root `--user`, bounded
+  `--memory`/`--memory-swap`/`--cpus`/`--pids-limit`, and a `scratch` runtime
+  stage with a digest-pinned builder. On Unix it also runs `run.sh` against a
+  fake `docker` binary to prove a hung scan is killed on expiry and invalid
+  `SCAN_TIMEOUT` values fail fast. None of this needs a real Docker daemon.
+- **End to end, needs Docker.** `make sandbox` builds the pinned image, then
+  `sandbox/run.sh path/to/contract.wasm` scans one module and prints the
+  `ScanReport` JSON. An optional second argument supplies a known-bad-hash list:
+  `sandbox/run.sh contract.wasm known-bad.txt`.
+
+## Diagnosing a blocked syscall (`EPERM`)
+
+`seccomp.json` refuses everything not on its allowlist: the default action is
+`SCMP_ACT_ERRNO` with `defaultErrnoRet: 1`, i.e. `EPERM`. A missing entry
+therefore surfaces as a scan that fails visibly, not as a silent wrong answer.
+If a scan starts erroring after a toolchain upgrade, a new syscall was likely
+introduced:
+
+1. Re-run the failing input through the tracing steps in
+   "How the list was derived" (or "Re-tracing runc init on x86_64") and read
+   the `type=1326` audit lines to identify the blocked call.
+2. For a quick aarch64 confirmation, run busybox under the same options and
+   profile as in "Checking that other syscalls are blocked": a denied call
+   prints `Operation not permitted`.
+3. Add the name to the correct group (`sorosentinel-scan` or `runc init`) in
+   `seccomp.json`, then re-run every input repeatedly on both architectures
+   before committing.
+
+Do not broaden the list to silence an error without a trace: the profile only
+ever contains what tracing observed, and anything unobserved stays refused.
+
+## Network syscalls are denied
+
+Network access is stopped by two independent layers, both of which must stay in
+place:
+
+- **Namespace.** `run.sh` passes `--network none`, so the container has no
+  network interface to begin with.
+- **seccomp.** `socket`, `connect`, `bind`, `listen`, `accept`, `sendto`,
+  `recvfrom`, `sendmsg`, `recvmsg`, `socketpair` and the other socket calls are
+  absent from the allowlist, so they return `EPERM` even if the namespace were
+  ever misconfigured.
+
+When re-tracing syscalls, keep both layers intact and never add socket calls to
+the allowlist.

@@ -1,7 +1,10 @@
-//! The `contractenvmetav0` custom section: an `SCEnvMetaEntry` written by the
-//! contract's author. The network does not check it, so it is a claim.
+//! The contract's custom metadata sections: author-written claims that the
+//! network does not check.
 //!
 //! Shape verified against two primary sources, not assumed:
+//! - `contractmetav0` is a concatenated sequence of `SCMetaEntry` XDR values,
+//!   verified against stellar-protocol CAP-46 and the `contractmeta!` macro in
+//!   rs-soroban-sdk v29.0.1.
 //! - `go-stellar-sdk` v0.7.3 `xdr.ScEnvMetaEntry`: a union on `kind` (int32,
 //!   only arm 0 = interface version) carrying `{ uint32 protocol; uint32
 //!   preRelease }`, so 12 bytes big-endian in total.
@@ -10,6 +13,74 @@
 //!   `protocol` ranges 21..=29.
 
 pub const ENV_META_SECTION: &str = "contractenvmetav0";
+pub const CONTRACT_META_SECTION: &str = "contractmetav0";
+
+const META_V0_KIND: u32 = 0;
+const MAX_META_STRING_BYTES: usize = 64;
+
+struct MetaReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl MetaReader<'_> {
+    fn u32(&mut self) -> Option<u32> {
+        let end = self.offset.checked_add(4)?;
+        let bytes = self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        if len > MAX_META_STRING_BYTES {
+            return None;
+        }
+        let end = self.offset.checked_add(len)?;
+        let bytes = self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        let pad = (4 - len % 4) % 4;
+        let end = self.offset.checked_add(pad)?;
+        self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        let value = std::str::from_utf8(bytes).ok()?;
+        Some(value.to_owned())
+    }
+}
+
+/// Reads the sole `rssdkver` claim from the module's `contractmetav0` entries.
+/// The returned string is the module's raw claim; it is not interpreted as a
+/// semantic version and may therefore be reported even when it is malformed.
+pub fn sdk_version(bodies: &[Vec<u8>]) -> Option<String> {
+    let mut found = None;
+    for body in bodies {
+        if body.is_empty() {
+            return None;
+        }
+        let mut reader = MetaReader {
+            bytes: body,
+            offset: 0,
+        };
+        while reader.offset < body.len() {
+            if reader.u32()? != META_V0_KIND {
+                return None;
+            }
+            let key = reader.string()?;
+            let value = reader.string()?;
+            if key == "rssdkver" {
+                // This untrusted string is emitted in a report, so reject
+                // controls and non-ASCII bidi characters rather than rendering them.
+                if !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+                    return None;
+                }
+                if found.replace(value).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    found
+}
 
 /// The only `SCEnvMetaKind` arm in the pinned XDR.
 const INTERFACE_VERSION_KIND: u32 = 0;

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use common::{Dispatch, module, module_dispatch};
 use scan_core::{KnownBadHashes, scan};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 const SCAN_REPORT_ID: &str = "urn:sorosentinel:schema:v1:ScanReport";
 const COMMON_ID: &str = "urn:sorosentinel:schema:v1:common";
@@ -358,6 +359,80 @@ fn claimed_meta_keys_are_allowed_by_schema() {
     }
 }
 
+// ---- pinned schema files match their recorded checksums ----
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for b in Sha256::digest(bytes) {
+        s.push(DIGITS[(b >> 4) as usize] as char);
+        s.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// A hand edit to any pinned schema file must fail the build, not pass quietly.
+#[test]
+fn test_intel_schemas_checksums_intact() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../intel-schemas");
+    let sums_path = dir.join("SHA256SUMS");
+    let text = std::fs::read_to_string(&sums_path).unwrap_or_else(|e| panic!("{sums_path:?}: {e}"));
+
+    let mut listed = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (expected, file) = line
+            .split_once("  ")
+            .unwrap_or_else(|| panic!("{sums_path:?}:{}: malformed line {line:?}", i + 1));
+        assert_eq!(expected.len(), 64, "{sums_path:?}:{}: {expected:?}", i + 1);
+        assert!(
+            expected
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{sums_path:?}:{}: {expected:?} is not lowercase hex",
+            i + 1
+        );
+        assert!(
+            !file.is_empty() && !file.contains('/') && file != "PINNED" && file != "SHA256SUMS",
+            "{sums_path:?}:{}: unexpected entry {file:?}",
+            i + 1
+        );
+        assert!(
+            !listed.contains(&file.to_owned()),
+            "{sums_path:?}: duplicate entry {file:?}"
+        );
+
+        let path = dir.join(file);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let actual = sha256_hex(&bytes);
+        assert_eq!(
+            actual, expected,
+            "{path:?} was edited by hand: SHA256SUMS says {expected}, file hashes to {actual}"
+        );
+        listed.push(file.to_owned());
+    }
+
+    let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{dir:?}: {e}"))
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|e| panic!("{dir:?}: {e}"))
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name != "PINNED" && name != "SHA256SUMS")
+        .collect();
+    on_disk.sort();
+    listed.sort();
+    assert_eq!(
+        listed, on_disk,
+        "SHA256SUMS must list exactly the pinned schema files in intel-schemas/"
+    );
+}
+
 // ---- the validator rejects what the schema forbids ----
 
 fn mutated(f: impl FnOnce(&mut Map<String, Value>)) -> Value {
@@ -473,4 +548,31 @@ fn validator_rejects_schema_violations() {
 #[should_panic(expected = "unsupported regex syntax")]
 fn pattern_subset_refuses_unknown_syntax() {
     Pattern::compile("^(a|b)$");
+}
+
+#[test]
+fn export_findings_validate_against_the_unchanged_pinned_schema() {
+    // Function-v0: kind, empty doc, name "invoke", no inputs or outputs.
+    let mut spec = Vec::new();
+    spec.extend(0u32.to_be_bytes());
+    spec.extend(0u32.to_be_bytes());
+    spec.extend(6u32.to_be_bytes());
+    spec.extend(b"invoke\0\0");
+    spec.extend(0u32.to_be_bytes());
+    spec.extend(0u32.to_be_bytes());
+    let r = scan(
+        &module(
+            &[],
+            &["invoke", "name", "symbol", "balance", "mint"],
+            &[("contractspecv0", &spec)],
+        ),
+        &KnownBadHashes::default(),
+    )
+    .unwrap();
+    for code in ["S-SPEC-EXPORT-MISMATCH", "S-SEP41-ADMIN-EXPORTS"] {
+        assert!(r.indicators.iter().any(|i| i.code == code));
+    }
+    let json = serde_json::to_value(r).unwrap();
+    let errors = Schemas::pinned().check(&json);
+    assert!(errors.is_empty(), "{errors:?}: {json}");
 }

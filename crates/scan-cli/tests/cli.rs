@@ -1,6 +1,7 @@
 //! End-to-end CLI tests: a real process, real exit codes, both output formats.
 //! Scan has no server, so the process boundary is its integration surface.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -9,6 +10,14 @@ use scan_core::limits::MAX_MODULE_BYTES;
 
 /// A valid core module with no `contractspecv0`, so it reports `S-NO-SPEC`.
 const EMPTY_MODULE: &[u8] = b"\0asm\x01\0\0\0";
+/// One exported no-op function and an empty `contractspecv0` section: a valid
+/// module that lists no indicators, only `not_checked` codes.
+const NO_INDICATOR_MODULE: &[u8] = b"\0asm\x01\0\0\0\
+    \x01\x04\x01\x60\x00\x00\
+    \x03\x02\x01\x00\
+    \x07\x09\x01\x05hello\x00\x00\
+    \x0a\x04\x01\x02\x00\x0b\
+    \x00\x0f\x0econtractspecv0";
 /// Right magic, wrong body: parses as nothing.
 const NOT_WASM: &[u8] = b"\0asm\x01\x01\x01\x01";
 
@@ -189,11 +198,84 @@ fn a_usage_error_exits_2_and_guesses_nothing() {
         vec!["--bogus", "x"],
         vec!["m.wasm", "--format", "sarif", "--format", "json"],
         vec!["m.wasm", "second.wasm"],
+        vec!["m.wasm", "--fail-on-indicator", "--fail-on-indicator"],
+        vec!["m.wasm", "--help"],
     ] {
         let (code, stdout, stderr) = run(&args, None);
         assert_eq!(code, 2, "{args:?}");
         assert_eq!(stdout, "");
         assert!(stderr.starts_with("usage:"), "{args:?} -> {stderr}");
+    }
+}
+
+/// Strict CI gating is opt-in: without the flag a report with indicators still
+/// exits 0, and with it the exit status is 3, distinct from errors (1) and usage
+/// (2). The report, `not_checked` included, is printed either way.
+#[test]
+fn test_cli_fail_on_indicator_flag() {
+    let flagged = fixture("fail-on-indicator.wasm", EMPTY_MODULE);
+    let flagged_path = flagged.to_str().expect("utf-8 path");
+    let none = fixture("fail-on-indicator-none.wasm", NO_INDICATOR_MODULE);
+    let none_path = none.to_str().expect("utf-8 path");
+
+    // Default behaviour is unchanged.
+    let baseline = stdout_json(&[flagged_path]);
+    assert_eq!(baseline["indicators"][0]["code"], "S-NO-SPEC");
+
+    // Indicators present: exit 3, same report on stdout, nothing on stderr.
+    let (code, stdout, stderr) = run(&[flagged_path, "--fail-on-indicator"], None);
+    assert_eq!(code, 3, "{stderr}");
+    assert_eq!(stderr, "");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json on stdout");
+    assert_eq!(report, baseline);
+    assert!(report["not_checked"].as_array().expect("nc").len() > 1);
+
+    // The flag works in either position and with SARIF.
+    let sarif_baseline = stdout_json(&[flagged_path, "--format", "sarif"]);
+    let (code, stdout, stderr) = run(
+        &["--fail-on-indicator", flagged_path, "--format", "sarif"],
+        None,
+    );
+    assert_eq!(code, 3, "{stderr}");
+    let log: serde_json::Value = serde_json::from_str(&stdout).expect("sarif on stdout");
+    assert_eq!(log, sarif_baseline);
+
+    // No indicators: exit 0, and `not_checked` is still disclosed.
+    let (code, stdout, stderr) = run(&[none_path, "--fail-on-indicator"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json on stdout");
+    assert!(
+        report["indicators"]
+            .as_array()
+            .expect("indicators")
+            .is_empty()
+    );
+    assert!(!report["not_checked"].as_array().expect("nc").is_empty());
+
+    // Stdin takes the same path.
+    let (code, _, stderr) = run(&["-", "--fail-on-indicator"], Some(EMPTY_MODULE));
+    assert_eq!(code, 3, "{stderr}");
+
+    // A module that cannot be analyzed is still an error, never a pass or a gate.
+    let bad = fixture("fail-on-indicator-invalid.wasm", NOT_WASM);
+    let (code, stdout, stderr) = run(
+        &[bad.to_str().expect("utf-8 path"), "--fail-on-indicator"],
+        None,
+    );
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr.trim(), r#"{"error":"invalid_wasm"}"#);
+}
+
+#[test]
+fn help_documents_the_flags_and_exit_statuses() {
+    for flag in ["--help", "-h"] {
+        let (code, stdout, stderr) = run(&[flag], None);
+        assert_eq!(code, 0, "{flag}");
+        assert_eq!(stderr, "", "{flag}");
+        assert!(stdout.starts_with("usage:"), "{flag} -> {stdout}");
+        assert!(stdout.contains("--fail-on-indicator"), "{flag}");
+        assert!(stdout.contains("  3  "), "{flag}");
     }
 }
 
@@ -265,6 +347,18 @@ fn test_cli_output_file_on_success_and_error() {
         assert_eq!(code, 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
     }
+    // The gate changes the exit status, not where the report goes.
+    let gated = dir.join("gated.json");
+    let args = [
+        good,
+        "--output",
+        gated.to_str().unwrap(),
+        "--fail-on-indicator",
+    ];
+    let (code, stdout, stderr) = run(&args, None);
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(gated.exists());
+
     let missing = dir.join("never.json");
     let (code, _, _) = run(&[bad, "--output", missing.to_str().unwrap()], None);
     assert_eq!(code, 1);
@@ -300,4 +394,149 @@ fn sarif_artifact_uri_ignores_spaces_dot_segments_and_unicode_in_the_path() {
         .as_str()
         .expect("hash");
     assert_eq!(uri, format!("{hash}.wasm"));
+}
+
+/// An empty, readable spec suppresses S-NO-SPEC without claiming a token API.
+/// The six not_checked disclosures must remain even when no indicator fires.
+const ZERO_INDICATOR_MODULE: &[u8] = b"\0asm\x01\0\0\0\0\x0f\x0econtractspecv0";
+
+#[test]
+fn test_cli_exit_code_matrix() {
+    let cases = [
+        ("matrix-zero.wasm", ZERO_INDICATOR_MODULE, 0, None),
+        ("matrix-indicator.wasm", EMPTY_MODULE, 0, None),
+        ("matrix-malformed.wasm", NOT_WASM, 1, Some("invalid_wasm")),
+    ];
+    for format in ["json", "sarif"] {
+        for (name, bytes, expected_code, error) in cases {
+            let file = fixture(name, bytes);
+            let (code, stdout, stderr) =
+                run(&[file.to_str().expect("path"), "--format", format], None);
+            assert_eq!(code, expected_code, "{name} {format}: {stderr}");
+            if let Some(error) = error {
+                assert!(stdout.is_empty(), "{name} {format}: {stdout}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&stderr).unwrap(),
+                    serde_json::json!({"error": error})
+                );
+            } else {
+                assert!(stderr.is_empty(), "{name} {format}: {stderr}");
+                let value: serde_json::Value = serde_json::from_str(&stdout).expect("report");
+                if format == "json" {
+                    assert_eq!(
+                        value["indicators"].as_array().unwrap().len(),
+                        usize::from(bytes == EMPTY_MODULE)
+                    );
+                    assert!(!value["not_checked"].as_array().unwrap().is_empty());
+                } else {
+                    assert_eq!(
+                        rule_ids(&value).contains(&"S-NO-SPEC".to_owned()),
+                        bytes == EMPTY_MODULE
+                    );
+                }
+            }
+        }
+        let absent = scratch_dir().join(format!("matrix-missing-{format}.wasm"));
+        assert!(!absent.exists(), "missing-input fixture must not exist");
+        let (code, stdout, stderr) =
+            run(&[absent.to_str().expect("path"), "--format", format], None);
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stderr).unwrap(),
+            serde_json::json!({"error": "unreadable_input"})
+        );
+    }
+}
+
+/// A valid module right at the byte cap. An uninterpreted custom section fills
+/// the remaining space; the length itself is encoded as unsigned LEB128.
+fn module_at_size_cap() -> Vec<u8> {
+    let mut bytes = ZERO_INDICATOR_MODULE.to_vec();
+    let payload_len = MAX_MODULE_BYTES - bytes.len() - 4; // section id + 3-byte length
+    assert!((1 << 14..1 << 21).contains(&payload_len));
+    bytes.push(0);
+    let mut length = payload_len;
+    loop {
+        let low = (length & 0x7f) as u8;
+        length >>= 7;
+        bytes.push(low | if length == 0 { 0 } else { 0x80 });
+        if length == 0 {
+            break;
+        }
+    }
+    bytes.push(0); // empty custom-section name
+    bytes.resize(MAX_MODULE_BYTES, 0);
+    bytes
+}
+
+#[test]
+fn test_cli_stdin_and_size_cap() {
+    let at_cap = module_at_size_cap();
+    let mut over_cap = at_cap.clone();
+    over_cap.push(0);
+    for format in ["json", "sarif"] {
+        for (name, bytes) in [
+            ("small", ZERO_INDICATOR_MODULE),
+            ("at-cap", at_cap.as_slice()),
+        ] {
+            let file = fixture(&format!("stdin-{name}-{format}.wasm"), bytes);
+            let file_output = run(&[file.to_str().expect("path"), "--format", format], None);
+            let stdin_output = run(&["-", "--format", format], Some(bytes));
+            assert_eq!(file_output.0, 0, "{name} {format}: {}", file_output.2);
+            assert!(!file_output.1.is_empty());
+            assert!(file_output.2.is_empty());
+            // Compare the serialized bytes, including the final newline, not JSON values.
+            assert_eq!(stdin_output, file_output, "{name} {format}");
+        }
+        let file = fixture(&format!("stdin-over-cap-{format}.wasm"), &over_cap);
+        for output in [
+            run(&[file.to_str().expect("path"), "--format", format], None),
+            run(&["-", "--format", format], Some(&over_cap)),
+        ] {
+            assert_eq!(output.0, 1);
+            assert!(output.1.is_empty());
+            assert_eq!(output.2.trim(), r#"{"error":"too_large"}"#);
+        }
+    }
+}
+
+#[test]
+fn test_cli_sarif_required_fields() {
+    for (name, bytes) in [("zero", ZERO_INDICATOR_MODULE), ("indicator", EMPTY_MODULE)] {
+        let file = fixture(&format!("sarif-fields-{name}.wasm"), bytes);
+        let value = stdout_json(&[file.to_str().expect("path"), "--format", "sarif"]);
+        assert_eq!(
+            value["$schema"],
+            "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
+        );
+        assert_eq!(value["version"], "2.1.0");
+        let runs = value["runs"].as_array().expect("runs array");
+        assert_eq!(runs.len(), 1);
+        let driver = &runs[0]["tool"]["driver"];
+        assert_eq!(driver["name"], "sorosentinel-scan");
+        assert_eq!(driver["version"], scan_core::RULESET_VERSION);
+        let rules = driver["rules"].as_array().expect("rules array");
+        let mut ids = BTreeSet::new();
+        for rule in rules {
+            let id = rule["id"].as_str().expect("string rule ID");
+            assert!(!id.is_empty());
+            assert!(ids.insert(id), "duplicate rule ID {id}");
+        }
+        let results = runs[0]["results"].as_array().expect("results array");
+        assert!(
+            !results.is_empty(),
+            "not_checked disclosures remain visible"
+        );
+        for result in results {
+            let id = result["ruleId"].as_str().expect("string ruleId");
+            assert!(ids.contains(id), "undeclared result {id}");
+            assert!(
+                !result["message"]["text"]
+                    .as_str()
+                    .expect("message text")
+                    .is_empty()
+            );
+        }
+    }
 }

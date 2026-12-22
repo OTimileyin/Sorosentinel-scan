@@ -346,3 +346,90 @@ fn test_sarif_artifact_uri_sanitization() {
     assert!(stem.chars().all(|c| c.is_ascii_hexdigit()), "{stem}");
     assert!(uris.iter().all(|uri| *uri == artifact), "{uris:?}");
 }
+
+#[test]
+fn test_sarif_required_fields_and_duplicate_rules() {
+    for bytes in [
+        module(&[], &["hello"], &[SPEC]),
+        module(HOSTILE_IMPORTS, &[], &[]),
+    ] {
+        let mut report = scan_bytes(&bytes);
+        // Duplicate observations must not create duplicate declarations.
+        if let Some(indicator) = report.indicators.first().cloned() {
+            report.indicators.push(indicator);
+        }
+        let value = log(&report);
+        assert_eq!(
+            value["$schema"],
+            "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
+        );
+        assert_eq!(value["version"], "2.1.0");
+        let runs = value["runs"].as_array().expect("runs array");
+        assert_eq!(runs.len(), 1);
+        let driver = &runs[0]["tool"]["driver"];
+        assert_eq!(driver["name"], "sorosentinel-scan");
+        assert_eq!(driver["version"], RULESET_VERSION);
+        let rules = driver["rules"].as_array().expect("rules array");
+        let mut ids = BTreeSet::new();
+        for rule in rules {
+            let id = rule["id"].as_str().expect("string rule ID");
+            assert!(!id.is_empty());
+            assert!(ids.insert(id), "duplicate rule ID {id}");
+        }
+        let results = runs[0]["results"].as_array().expect("results array");
+        assert_eq!(
+            results.len(),
+            report.indicators.len() + report.not_checked.len()
+        );
+        for result in results {
+            let id = result["ruleId"].as_str().expect("string ruleId");
+            assert!(ids.contains(id), "undeclared result {id}");
+        }
+    }
+}
+
+#[test]
+fn test_sarif_zero_indicators() {
+    let report = scan_bytes(&module(&[], &["hello"], &[SPEC]));
+    assert!(report.indicators.is_empty());
+    assert!(!report.not_checked.is_empty());
+    let run = run(&report);
+    let results = run["results"].as_array().expect("results array");
+    // A real scan always discloses its limits. Zero indicators does not mean
+    // zero results: removing these review results would hide required notices.
+    assert_eq!(results.len(), report.not_checked.len());
+    for code in &report.not_checked {
+        assert!(results.iter().any(|result| result["ruleId"] == *code
+            && result["kind"] == "review"
+            && result["message"]["text"] == *code));
+    }
+    let driver = &run["tool"]["driver"];
+    assert_eq!(driver["name"], "sorosentinel-scan");
+    assert_eq!(driver["version"], RULESET_VERSION);
+    assert!(driver["rules"].is_array());
+}
+
+#[test]
+fn empty_renderer_report_has_an_explicit_empty_results_array() {
+    // Renderer-only edge case. scan() never returns this report: its mandatory
+    // not_checked notices must not be cleared in the production pipeline.
+    let report = ScanReport {
+        indicators: vec![],
+        not_checked: vec![],
+        ..scan_bytes(&module(&[], &["hello"], &[SPEC]))
+    };
+    let value = log(&report);
+    assert_eq!(value["version"], "2.1.0");
+    assert!(value["$schema"].is_string());
+    let runs = value["runs"].as_array().expect("runs array");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["results"], serde_json::json!([]));
+    let driver = &runs[0]["tool"]["driver"];
+    assert_eq!(driver["name"], "sorosentinel-scan");
+    assert_eq!(driver["version"], RULESET_VERSION);
+    assert_eq!(driver["rules"], serde_json::json!([]));
+    assert_eq!(
+        runs[0]["artifacts"][0]["hashes"]["sha-256"],
+        report.wasm_sha256
+    );
+}

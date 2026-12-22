@@ -5,12 +5,31 @@
 # pinned files by hand; `make schemas-check` (part of verify) enforces this.
 #
 # Usage: scripts/pin-intel-schemas.sh <tag>     e.g. v0.1.0-next.0
+#        scripts/pin-intel-schemas.sh --check   verify SHA256SUMS, exit 1 on drift
 set -eu
 
-TAG="${1:?usage: $0 <tag>}"
 REPO="SoroSentinel/Sorosentinel-intel"
 OUT="$(cd "$(dirname "$0")/.." && pwd)/intel-schemas"
 FILES="schemas/jsonschema/ScanReport.json schemas/jsonschema/common.json wording/blocklist.yaml"
+
+if [ "${1:-}" = "--check" ]; then
+  cd "$OUT"
+  if [ ! -f SHA256SUMS ]; then
+    echo "missing $OUT/SHA256SUMS" >&2
+    exit 1
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -c SHA256SUMS
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c SHA256SUMS
+  else
+    echo "no SHA-256 tool found (need shasum or sha256sum)" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+TAG="${1:?usage: $0 <tag> | --check}"
 
 COMMIT=$(git ls-remote "https://github.com/$REPO" "refs/tags/$TAG^{}" | cut -f1)
 [ -n "$COMMIT" ] || COMMIT=$(git ls-remote "https://github.com/$REPO" "refs/tags/$TAG" | cut -f1)

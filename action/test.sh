@@ -10,6 +10,8 @@
 #   oversized WASM -> unanalyzable SARIF    (T6)
 #   scan error + hostile facts -> SARIF     (T7)
 #   rejected inputs (tag/path injection)    (T8)
+#   multi-file merge, rule deduplication    (T9)
+#   empty results directory -> fail         (T10)
 # Plus: bash syntax, node syntax, action.yml parses, every `uses:` pinned.
 #
 # Usage: bash action/test.sh   (or `make action-test`)
@@ -215,6 +217,39 @@ if (mode === 'oversized') {
 if (mode === 'error') {
   forbid(results[0] && results[0].message.text === 'unanalyzable error=invalid_wasm', 'error message');
 }
+if (mode === 'merge') {
+  // Three reports with overlapping codes, and one code twice in one report.
+  const expectedRules = [
+    'NC-AUTH-CHECKS', 'NC-RUNTIME-BEHAVIOR', 'NC-SEP41-CONFORMANCE', 'NC-SOURCE-CODE',
+    'S-CROSS-CALL', 'S-OLD-SDK', 'S-SEP41-DEVIATION', 'S-UPGRADEABLE',
+  ];
+  forbid(log.runs.length === 1, `expected 1 run, got ${log.runs.length}`);
+  forbid(ids.join() === expectedRules.join(), `rules: ${ids.join()}`);
+  forbid(results.length === 13, `expected 13 results, got ${results.length}`);
+  forbid(results.every((r) => ids.includes(r.ruleId)), 'result without a rule');
+  forbid(ids.every((id) => results.some((r) => r.ruleId === id)), 'rule without a result');
+  forbid(run.tool.driver.version === '2026.10.3', `driver.version: ${run.tool.driver.version}`);
+  const uris = ['contracts/token/token.wasm', 'contracts/vault/vault.wasm', 'contracts/reward/reward.wasm'];
+  forbid(run.artifacts.map((a) => a.location.uri).join() === uris.join(), 'artifact order');
+  forbid(run.artifacts.every((a, i) => a.hashes['sha-256'] === 'abc'[i].repeat(64)), 'artifact hashes');
+  const perFile = uris.map((u) => results.filter((r) => r.locations[0].physicalLocation.artifactLocation.uri === u).length);
+  forbid(perFile.join() === '4,6,3', `results per file: ${perFile.join()}`);
+  forbid(results.filter((r) => r.ruleId === 'S-UPGRADEABLE').length === 2, 'S-UPGRADEABLE from both files');
+  forbid(results.filter((r) => r.ruleId === 'NC-RUNTIME-BEHAVIOR').length === 3, 'NC-RUNTIME-BEHAVIOR from all files');
+  const deviations = results.filter((r) => r.ruleId === 'S-SEP41-DEVIATION').map((r) => r.message.text);
+  forbid(deviations.join('|') === 'S-SEP41-DEVIATION deviating_functions=transfer|S-SEP41-DEVIATION deviating_functions=approve', `repeated code in one report: ${deviations.join('|')}`);
+  forbid(results.find((r) => r.ruleId === 'S-SEP41-DEVIATION').kind === 'review', 'non-informational kind');
+}
+if (mode === 'merge-mixed') {
+  // The same three reports, one on another ruleset version, plus a malformed one.
+  forbid(log.runs.length === 1, `expected 1 run, got ${log.runs.length}`);
+  forbid(results.length === 14, `expected 14 results, got ${results.length}`);
+  forbid(ids.length === 9 && ids.includes('SCAN-UNANALYZABLE'), `rules: ${ids.join()}`);
+  forbid(run.tool.driver.version === 'v0.1.0', `mixed ruleset versions must fall back to the tool version, got ${run.tool.driver.version}`);
+  const bad = results.filter((r) => r.ruleId === 'SCAN-UNANALYZABLE');
+  forbid(bad.length === 1 && bad[0].message.text === 'unanalyzable error=invalid_report', 'malformed report result');
+  forbid(run.artifacts.length === 4 && run.artifacts[3].hashes === undefined, 'malformed report artifact must carry no hash');
+}
 if (mode === 'hostile') {
   forbid(results[0].message.text.startsWith('S-SEP41-DEVIATION deviating_functions=a b c'), `sanitized facts: ${results[0].message.text}`);
 }
@@ -294,5 +329,65 @@ TEST_SCAN_BIN="$FAKE_SCAN" run_action "$WS" "../escape.sarif" "" "v0.1.0" "" "ok
   > "$TMP/t8b.out" 2> "$TMP/t8b.err" && fail "T8 must reject a sarif-file outside the workspace"
 grep -Fq "sarif-file" "$TMP/t8b.err" || fail "T8 lacks the sarif-file rejection"
 ok "T8 input rejection: tag with path segments and a ../ sarif-file are refused"
+
+# ------------------------------------------------ T9 multi-file SARIF merge
+# sarif.mjs is driven directly with a results directory in run.sh's layout
+# (<id>.path plus <id>.report.json or <id>.error), so the merge is tested
+# without the fake scanner.
+write_result() { # <dir> <id> <relative-path> <report-json>
+  printf '%s' "$3" > "$1/$2.path"
+  printf '%s' "$4" > "$1/$2.report.json"
+}
+RES="$TMP/merge-results"
+mkdir -p "$RES"
+write_result "$RES" 0001 "contracts/token/token.wasm" \
+  "{\"wasm_sha256\":\"$(printf 'a%.0s' $(seq 64))\",\"ruleset_version\":\"2026.10.3\",\"indicators\":[{\"code\":\"S-UPGRADEABLE\",\"informational\":true},{\"code\":\"S-OLD-SDK\",\"informational\":true,\"facts\":{\"claimed_protocol_version\":\"20\"}}],\"not_checked\":[\"NC-RUNTIME-BEHAVIOR\",\"NC-SOURCE-CODE\"]}"
+write_result "$RES" 0002 "contracts/vault/vault.wasm" \
+  "{\"wasm_sha256\":\"$(printf 'b%.0s' $(seq 64))\",\"ruleset_version\":\"2026.10.3\",\"indicators\":[{\"code\":\"S-UPGRADEABLE\",\"informational\":true},{\"code\":\"S-CROSS-CALL\",\"informational\":true},{\"code\":\"S-SEP41-DEVIATION\",\"informational\":false,\"facts\":{\"deviating_functions\":\"transfer\"}},{\"code\":\"S-SEP41-DEVIATION\",\"informational\":false,\"facts\":{\"deviating_functions\":\"approve\"}}],\"not_checked\":[\"NC-RUNTIME-BEHAVIOR\",\"NC-SEP41-CONFORMANCE\"]}"
+write_result "$RES" 0003 "contracts/reward/reward.wasm" \
+  "{\"wasm_sha256\":\"$(printf 'c%.0s' $(seq 64))\",\"ruleset_version\":\"2026.10.3\",\"indicators\":[],\"not_checked\":[\"NC-RUNTIME-BEHAVIOR\",\"NC-SOURCE-CODE\",\"NC-AUTH-CHECKS\"]}"
+node "$ACTION_DIR/sarif.mjs" --results "$RES" --out "$TMP/merge.sarif" --tool-version "v0.1.0" \
+  > "$TMP/t9.out" 2> "$TMP/t9.err" || fail "T9 merge exited non-zero: $(cat "$TMP/t9.err")"
+grep -Fxq "files=3" "$TMP/t9.out" || fail "T9 stdout lacks files=3"
+grep -Fxq "results=13" "$TMP/t9.out" || fail "T9 stdout lacks results=13"
+grep -Fxq "unanalyzable=0" "$TMP/t9.out" || fail "T9 stdout lacks unanalyzable=0"
+node "$TMP/check.mjs" merge "$TMP/merge.sarif" || fail "T9 merge assertions"
+node "$ACTION_DIR/sarif.mjs" --results "$RES" --out "$TMP/merge-again.sarif" --tool-version "v0.1.0" \
+  > /dev/null || fail "T9 second merge exited non-zero"
+cmp -s "$TMP/merge.sarif" "$TMP/merge-again.sarif" || fail "T9 merge output is not deterministic"
+ok "T9 merge of 3 reports: one SARIF 2.1.0 run, 8 deduplicated sorted rules, all 13 results kept, deterministic"
+
+sed 's/"ruleset_version":"2026.10.3"/"ruleset_version":"2026.11.0"/' "$RES/0003.report.json" > "$TMP/0003.report.json"
+mv "$TMP/0003.report.json" "$RES/0003.report.json"
+printf 'contracts/broken/broken.wasm' > "$RES/0004.path"
+printf '{"wasm_sha256":"not-a-hash","indicators":' > "$RES/0004.report.json"
+node "$ACTION_DIR/sarif.mjs" --results "$RES" --out "$TMP/merge-mixed.sarif" --tool-version "v0.1.0" \
+  > "$TMP/t9b.out" 2> "$TMP/t9b.err" || fail "T9 mixed merge exited non-zero: $(cat "$TMP/t9b.err")"
+grep -Fxq "unanalyzable=1" "$TMP/t9b.out" || fail "T9 mixed merge stdout lacks unanalyzable=1"
+node "$TMP/check.mjs" merge-mixed "$TMP/merge-mixed.sarif" || fail "T9 mixed merge assertions"
+ok "T9 merge with mixed ruleset versions and a malformed report: tool version used, malformed file unanalyzable, other results kept"
+
+# ------------------------------------------------- T10 empty results dir
+EMPTY="$TMP/empty-results"
+mkdir -p "$EMPTY"
+set +e
+node "$ACTION_DIR/sarif.mjs" --results "$EMPTY" --out "$TMP/empty.sarif" --tool-version "v0.1.0" \
+  > "$TMP/t10.out" 2> "$TMP/t10.err"
+status=$?
+set -e
+[ "$status" -eq 2 ] || fail "T10 empty results dir must exit 2, got $status"
+grep -Fq "no per-file results" "$TMP/t10.err" || fail "T10 lacks the empty-input explanation"
+[ ! -f "$TMP/empty.sarif" ] || fail "T10 wrote a SARIF log for zero files"
+
+# A report with no .path companion is not a per-file result either.
+printf '{}' > "$EMPTY/0001.report.json"
+set +e
+node "$ACTION_DIR/sarif.mjs" --results "$EMPTY" --out "$TMP/empty.sarif" --tool-version "v0.1.0" \
+  > "$TMP/t10b.out" 2> "$TMP/t10b.err"
+status=$?
+set -e
+[ "$status" -eq 2 ] || fail "T10 report without a .path must exit 2, got $status"
+[ ! -f "$TMP/empty.sarif" ] || fail "T10 wrote a SARIF log for a stray report"
+ok "T10 empty results dir: exits 2 with an explanation, no SARIF; a stray report without .path counts as empty"
 
 printf '\nall %d action checks passed\n' "$PASS"

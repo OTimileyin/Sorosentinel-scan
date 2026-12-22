@@ -42,7 +42,7 @@
 //! still emits its indicator, and call-reachability limits are disclosed in
 //! `not_checked[]` (`NC-RUNTIME-BEHAVIOR`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::meta::EnvMetaClaim;
 use crate::parse::Module;
@@ -62,6 +62,8 @@ pub enum IndicatorCode {
     NoSpec,
     OldSdk,
     Sep41Deviation,
+    SpecExportMismatch,
+    Sep41AdminExports,
     KnownBadHash,
 }
 
@@ -76,6 +78,8 @@ impl IndicatorCode {
         Self::NoSpec,
         Self::OldSdk,
         Self::Sep41Deviation,
+        Self::SpecExportMismatch,
+        Self::Sep41AdminExports,
         Self::KnownBadHash,
     ];
 
@@ -90,6 +94,8 @@ impl IndicatorCode {
             Self::NoSpec => "S-NO-SPEC",
             Self::OldSdk => "S-OLD-SDK",
             Self::Sep41Deviation => "S-SEP41-DEVIATION",
+            Self::SpecExportMismatch => "S-SPEC-EXPORT-MISMATCH",
+            Self::Sep41AdminExports => "S-SEP41-ADMIN-EXPORTS",
             Self::KnownBadHash => "S-KNOWN-BAD-HASH",
         }
     }
@@ -105,6 +111,8 @@ impl IndicatorCode {
             "S-NO-SPEC" => Some(Self::NoSpec),
             "S-OLD-SDK" => Some(Self::OldSdk),
             "S-SEP41-DEVIATION" => Some(Self::Sep41Deviation),
+            "S-SPEC-EXPORT-MISMATCH" => Some(Self::SpecExportMismatch),
+            "S-SEP41-ADMIN-EXPORTS" => Some(Self::Sep41AdminExports),
             "S-KNOWN-BAD-HASH" => Some(Self::KnownBadHash),
             _ => None,
         }
@@ -223,6 +231,7 @@ pub fn detect(
     claim: Option<EnvMetaClaim>,
     sep41: Option<&Sep41Claim>,
     token_like: bool,
+    functions: Option<&[spec::FunctionSig]>,
 ) -> Vec<Indicator> {
     let mut out = Vec::new();
     let has = |(module, name): (&str, &str)| m.imports(module, name);
@@ -303,6 +312,32 @@ pub fn detect(
     }
     if let Some(claim) = sep41 {
         out.push(sep41_indicator(claim));
+    }
+    if let Some(functions) = functions
+        && let Some(indicator) = spec_export_mismatch(m, functions)
+    {
+        out.push(indicator);
+    }
+    let exports_token_like = spec::SEP41
+        .iter()
+        .filter(|(name, _, _)| m.exports(name))
+        .count()
+        >= spec::TOKEN_LIKE_MIN_NAMES;
+    if token_like || exports_token_like {
+        let admin: Vec<&str> = ["clawback", "mint", "set_admin", "set_authorized"]
+            .into_iter()
+            .filter(|name| m.exports(name))
+            .collect();
+        if !admin.is_empty() {
+            let mut facts = BTreeMap::new();
+            facts.insert("admin_exports".to_owned(), admin.join(","));
+            facts.insert("admin_export_count".to_owned(), admin.len().to_string());
+            out.push(Indicator {
+                code: IndicatorCode::Sep41AdminExports.as_str(),
+                informational: true,
+                facts,
+            });
+        }
     }
     if token_like && !has(CONTRACT_EVENT) {
         let mut facts = BTreeMap::new();
@@ -399,4 +434,65 @@ fn informational(code: IndicatorCode) -> Indicator {
         informational: true,
         facts: BTreeMap::new(),
     }
+}
+
+/// Compare only a fully readable spec with measured function exports. Host
+/// entrypoints and memory are excluded by exact name, never by prefix.
+fn spec_export_mismatch(m: &Module, functions: &[spec::FunctionSig]) -> Option<Indicator> {
+    fn relevant(name: &str) -> bool {
+        !matches!(name, "_" | "__constructor" | "__check_auth" | "memory")
+    }
+    let claimed: BTreeSet<&str> = functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| relevant(n))
+        .collect();
+    let exported: BTreeSet<&str> = m
+        .function_exports
+        .iter()
+        .map(String::as_str)
+        .filter(|n| relevant(n))
+        .collect();
+    let spec_only: Vec<&str> = claimed.difference(&exported).copied().collect();
+    let wasm_only: Vec<&str> = exported.difference(&claimed).copied().collect();
+    if spec_only.is_empty() && wasm_only.is_empty() {
+        return None;
+    }
+    // Untrusted names are UTF-8 hex, so control/bidi bytes, prohibited wording
+    // and markup cannot become public text. Counts remain complete; name lists
+    // contain at most three 64-byte prefixes (<= 386 characters per fact).
+    fn names_hex(names: &[&str]) -> String {
+        names
+            .iter()
+            .take(3)
+            .map(|name| {
+                name.as_bytes()
+                    .iter()
+                    .take(64)
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    let mut facts = BTreeMap::new();
+    facts.insert(
+        "spec_only_function_count".to_owned(),
+        spec_only.len().to_string(),
+    );
+    facts.insert(
+        "wasm_only_function_count".to_owned(),
+        wasm_only.len().to_string(),
+    );
+    facts.insert("spec_only_names_hex".to_owned(), names_hex(&spec_only));
+    facts.insert("wasm_only_names_hex".to_owned(), names_hex(&wasm_only));
+    facts.insert(
+        "name_encoding".to_owned(),
+        "utf8-hex:first-3:prefix-64-bytes".to_owned(),
+    );
+    Some(Indicator {
+        code: IndicatorCode::SpecExportMismatch.as_str(),
+        informational: true,
+        facts,
+    })
 }

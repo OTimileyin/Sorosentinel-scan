@@ -157,8 +157,9 @@ else
   mkdir -p "$WORK/unpack"
   tar -xzf "$WORK/$ASSET" -C "$WORK/unpack"
   SCAN_BIN="$WORK/unpack/${ASSET%.tar.gz}/sorosentinel-scan"
-  [ -f "$SCAN_BIN" ] && [ -x "$SCAN_BIN" ] \
-    || die "archive layout unexpected: no executable ${ASSET%.tar.gz}/sorosentinel-scan inside $ASSET"
+  if [ ! -f "$SCAN_BIN" ] || [ ! -x "$SCAN_BIN" ]; then
+    die "archive layout unexpected: no executable ${ASSET%.tar.gz}/sorosentinel-scan inside $ASSET"
+  fi
 
   log "verified asset=$ASSET sha256=$(printf '%s' "$EXPECTED" | awk '{print $1}') attestation=ok"
 fi
