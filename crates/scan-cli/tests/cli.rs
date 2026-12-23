@@ -160,6 +160,73 @@ fn stdin_and_a_file_give_the_identical_log() {
     assert_eq!(from_stdin, from_file);
 }
 
+/// JSON text with the whitespace between tokens removed; whitespace inside
+/// strings is kept.
+fn without_layout(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for c in json.chars() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[test]
+fn test_cli_pretty_json_equivalence() {
+    let file = fixture("pretty.wasm", EMPTY_MODULE);
+    let path = file.to_str().expect("utf-8 path");
+    for format in [&[][..], &["--format", "sarif"][..]] {
+        let compact_args = [&[path][..], format].concat();
+        let pretty_args = [&[path][..], format, &["--pretty"][..]].concat();
+        let (code, compact, stderr) = run(&compact_args, None);
+        assert_eq!(code, 0, "exit {code}: {stderr}");
+        let (code, pretty, stderr) = run(&pretty_args, None);
+        assert_eq!(code, 0, "exit {code}: {stderr}");
+
+        // The default stays one line for pipes; --pretty spreads the same value
+        // over many lines, indented two spaces per level.
+        assert_eq!(compact.lines().count(), 1, "{format:?}: {compact}");
+        assert!(pretty.lines().count() > 1, "{format:?}: {pretty}");
+        assert!(pretty.starts_with("{\n  \""), "{format:?}: {pretty}");
+        assert!(
+            pretty.lines().all(|line| {
+                let indent = line.len() - line.trim_start_matches(' ').len();
+                indent % 2 == 0 && !line.starts_with('\t')
+            }),
+            "{format:?}: {pretty}"
+        );
+
+        let compact_value: serde_json::Value = serde_json::from_str(&compact).expect("json");
+        let pretty_value: serde_json::Value = serde_json::from_str(&pretty).expect("json");
+        assert_eq!(pretty_value, compact_value, "{format:?}");
+        // Only whitespace differs: no key, value or key order changed.
+        assert_eq!(
+            without_layout(&pretty),
+            without_layout(&compact),
+            "{format:?}"
+        );
+    }
+
+    // stdin gives the same pretty output as the file.
+    let (code, from_stdin, stderr) = run(&["-", "--pretty"], Some(EMPTY_MODULE));
+    assert_eq!(code, 0, "exit {code}: {stderr}");
+    assert_eq!(from_stdin, run(&[path, "--pretty"], None).1);
+}
+
 #[test]
 fn failures_are_loud_on_stderr_and_empty_on_stdout() {
     let bad = fixture("invalid.wasm", NOT_WASM);
@@ -200,6 +267,7 @@ fn a_usage_error_exits_2_and_guesses_nothing() {
         vec!["m.wasm", "second.wasm"],
         vec!["m.wasm", "--fail-on-indicator", "--fail-on-indicator"],
         vec!["m.wasm", "--help"],
+        vec!["m.wasm", "--pretty", "--pretty"],
     ] {
         let (code, stdout, stderr) = run(&args, None);
         assert_eq!(code, 2, "{args:?}");
@@ -276,6 +344,25 @@ fn help_documents_the_flags_and_exit_statuses() {
         assert!(stdout.starts_with("usage:"), "{flag} -> {stdout}");
         assert!(stdout.contains("--fail-on-indicator"), "{flag}");
         assert!(stdout.contains("  3  "), "{flag}");
+    }
+}
+
+#[test]
+fn test_cli_directory_path_error() {
+    let dir = scratch_dir();
+    let (code, stdout, stderr) = run(&[dir.to_str().expect("utf-8 path")], None);
+    assert_ne!(code, 0);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr.trim(), r#"{"error":"unreadable_input"}"#);
+}
+
+#[test]
+fn test_cli_invalid_flags_stderr_only() {
+    for args in [vec!["--format", "xml"], vec!["--unknown-flag"]] {
+        let (code, stdout, stderr) = run(&args, None);
+        assert_eq!(code, 2, "{args:?}");
+        assert_eq!(stdout, "");
+        assert!(stderr.starts_with("usage:"), "{args:?} -> {stderr}");
     }
 }
 

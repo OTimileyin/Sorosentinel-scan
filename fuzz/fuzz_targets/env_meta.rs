@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use scan_core::limits::{MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS};
+use scan_core::limits::{MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES};
 use scan_core::meta;
 use scan_core::parse;
 
@@ -15,7 +15,7 @@ fuzz_target!(|data: &[u8]| {
     assert!(meta::claim(&[data.to_vec(), data.to_vec()]).is_none());
 
     if let Ok(m) = parse::parse(data) {
-        assert!(m.env_meta_bodies.len() <= MAX_ENV_META_SECTIONS);
+        assert!(m.env_meta_bodies.len() <= MAX_CUSTOM_SECTIONS);
         assert!(
             m.env_meta_bodies
                 .iter()

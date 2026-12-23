@@ -15,15 +15,21 @@ fn is_bidi_or_joiner(c: char) -> bool {
 }
 
 use libfuzzer_sys::fuzz_target;
-use scan_core::limits::{MAX_SPEC_BYTES, MAX_SPEC_SECTIONS};
+use scan_core::limits::{
+    MAX_CUSTOM_SECTIONS, MAX_SPEC_BYTES, MAX_SPEC_ENTRIES, MAX_SPEC_SECTIONS,
+};
 use scan_core::{KnownBadHashes, parse, scan, spec};
 
 fuzz_target!(|data: &[u8]| {
     // The reader is total: any body at all either yields signatures or none.
     let signatures = spec::signatures(&[data.to_vec()]);
 
-    // Claims made twice cancel out, whatever they say.
-    assert!(spec::signatures(&[data.to_vec(), data.to_vec()]).is_none());
+    // Sections merge in module order: the same body twice is either refused (an
+    // unreadable body, or a combined cap) or exactly the claims repeated.
+    if let Some(merged) = spec::signatures(&[data.to_vec(), data.to_vec()]) {
+        let once = signatures.as_ref().expect("merged an unreadable body");
+        assert_eq!(merged, [once.as_slice(), once.as_slice()].concat());
+    }
 
     if let Some(functions) = &signatures {
         for f in functions {
@@ -73,17 +79,18 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(m) = parse::parse(data) {
-        assert!(m.spec_bodies.len() <= MAX_SPEC_SECTIONS);
+        assert!(m.spec_bodies.len() <= MAX_CUSTOM_SECTIONS);
         assert!(m.spec_bodies.iter().all(|b| b.len() <= MAX_SPEC_BYTES));
-        if m.spec_bodies.len() > 1 {
+        if m.spec_bodies.len() > MAX_SPEC_SECTIONS {
             assert!(spec::signatures(&m.spec_bodies).is_none());
         }
-        if spec::signatures(&m.spec_bodies).is_some() {
-            // A claim that survived both gates came from exactly one real
-            // section, and a non-empty one.
+        if let Some(functions) = spec::signatures(&m.spec_bodies) {
+            // A claim that survived every gate came from real, non-empty
+            // sections within the combined entry cap.
             assert!(m.has_custom_section(spec::SPEC_SECTION));
-            assert_eq!(m.spec_bodies.len(), 1);
-            assert!(!m.spec_bodies[0].is_empty());
+            assert!(!m.spec_bodies.is_empty());
+            assert!(m.spec_bodies.iter().all(|b| !b.is_empty()));
+            assert!(functions.len() <= MAX_SPEC_ENTRIES as usize);
         }
     }
 });

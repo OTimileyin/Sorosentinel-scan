@@ -10,7 +10,7 @@ use common::{
 use scan_core::limits::{
     MAX_CONTRACT_META_BYTES, MAX_CONTRACT_META_ENTRIES, MAX_CONTRACT_META_SECTIONS,
     MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_MODULE_BYTES,
-    MAX_SPEC_BYTES, MAX_SPEC_SECTIONS,
+    MAX_SPEC_BYTES, MAX_SPEC_ENTRIES, MAX_SPEC_SECTIONS,
 };
 use scan_core::parse::Module;
 use scan_core::report::NOT_CHECKED;
@@ -3350,10 +3350,6 @@ fn test_hidden_wasm_exports_absent_from_spec() {
         vec![],
         vec![("contractspecv0", &b""[..])],
         vec![("contractspecv0", &b"invalid"[..])],
-        vec![
-            ("contractspecv0", spec.as_slice()),
-            ("contractspecv0", spec.as_slice()),
-        ],
     ] {
         let r = scan(&module(&[], &["invoke", "mint"], &customs), &known).unwrap();
         assert!(
@@ -3406,6 +3402,206 @@ fn export_mismatch_names_are_bounded_encoded_and_order_independent() {
         assert!(!value.contains('<'));
     }
     assert_eq!(i.facts["wasm_only_names_hex"].split(',').count(), 3);
+}
+#[test]
+fn test_multiple_conflicting_envmeta_sections() {
+    let old = env_meta(0, 19, 3);
+    let current = env_meta(0, 29, 0);
+    let orders = [
+        [(ENVMETA, old.as_slice()), (ENVMETA, current.as_slice())],
+        [(ENVMETA, current.as_slice()), (ENVMETA, old.as_slice())],
+    ];
+    let mut claimed = Vec::new();
+    for customs in orders {
+        let mut sections = vec![SPEC];
+        sections.extend_from_slice(&customs);
+        let bytes = module(&[], &["f"], &sections);
+        let parsed = parse(&bytes).unwrap();
+        assert_eq!(parsed.env_meta_bodies.len(), 2);
+        assert_eq!(scan_core::meta::claim(&parsed.env_meta_bodies), None);
+
+        let report = scan(&bytes, &KnownBadHashes::default()).unwrap();
+        assert!(report.claimed_meta.spec_present);
+        assert_eq!(report.claimed_meta.protocol_version, None);
+        assert!(
+            report.indicators.is_empty(),
+            "conflict must not trust either version: {:?}",
+            report.indicators
+        );
+        assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("protocol_version"), "{json}");
+        claimed.push(report.claimed_meta);
+    }
+    assert_eq!(
+        claimed[0], claimed[1],
+        "section order must not change output"
+    );
+
+    // Controls: one legible section is still reported, and an old one still
+    // raises the informational S-OLD-SDK indicator.
+    let old_report = claim_of(&[(ENVMETA, old.as_slice())]);
+    assert_eq!(old_report.claimed_meta.protocol_version, Some(19));
+    assert!(old_report.indicators.iter().any(|i| i.code == "S-OLD-SDK"));
+    let current_report = claim_of(&[(ENVMETA, current.as_slice())]);
+    assert_eq!(current_report.claimed_meta.protocol_version, Some(29));
+    assert!(current_report.indicators.is_empty());
+
+    // A third section, even repeating a version, still cancels the claim.
+    let bytes = module(
+        &[],
+        &["f"],
+        &[
+            (ENVMETA, old.as_slice()),
+            (ENVMETA, current.as_slice()),
+            (ENVMETA, current.as_slice()),
+            SPEC,
+        ],
+    );
+    let parsed = parse(&bytes).unwrap();
+    assert_eq!(parsed.env_meta_bodies.len(), 3);
+    assert!(scan_core::meta::claim(&parsed.env_meta_bodies).is_none());
+    let report = scan(&bytes, &KnownBadHashes::default()).unwrap();
+    assert_eq!(report.claimed_meta.protocol_version, None);
+    assert!(report.indicators.is_empty());
+    assert_eq!(report.not_checked, NOT_CHECKED.to_vec());
+}
+
+#[test]
+fn test_multiple_contractspec_sections() {
+    fn spec_fn(name: &str, inputs: &[u32], output: Option<u32>) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(0u32.to_be_bytes()); // SC_SPEC_ENTRY_FUNCTION_V0
+        xdr_string("", &mut b); // doc
+        xdr_string(name, &mut b);
+        b.extend((inputs.len() as u32).to_be_bytes());
+        for tag in inputs {
+            xdr_string("", &mut b); // input doc
+            xdr_string("a", &mut b); // input name
+            b.extend(tag.to_be_bytes());
+        }
+        match output {
+            Some(tag) => {
+                b.extend(1u32.to_be_bytes());
+                b.extend(tag.to_be_bytes());
+            }
+            None => b.extend(0u32.to_be_bytes()),
+        }
+        b
+    }
+
+    // Two valid sections combine into one function list in module order.
+    let first = spec_fn("transfer", &[19], None); // Address, wrong for SEP-41
+    let mut second = Vec::new();
+    second.extend(spec_fn("balance", &[19], Some(11))); // Address -> I128
+    second.extend(spec_fn("symbol", &[], Some(16))); // () -> String
+    let bytes = module(
+        &[],
+        &[],
+        &[
+            ("contractspecv0", first.as_slice()),
+            ("contractspecv0", second.as_slice()),
+        ],
+    );
+    let parsed = parse(&bytes).unwrap();
+    assert_eq!(parsed.spec_bodies.len(), 2);
+    let signatures = scan_core::spec::signatures(&parsed.spec_bodies).unwrap();
+    let names: Vec<&str> = signatures.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["transfer", "balance", "symbol"]);
+    assert_eq!(
+        scan_core::spec::signatures(&parsed.spec_bodies).unwrap(),
+        signatures,
+        "merge must be deterministic"
+    );
+
+    let report = scan(&bytes, &KnownBadHashes::default()).unwrap();
+    let deviation = report
+        .indicators
+        .iter()
+        .find(|i| i.code == "S-SEP41-DEVIATION")
+        .expect("functions from both sections must be compared");
+    assert_eq!(deviation.facts["declared_interface_functions"], "3");
+    assert!(deviation.facts["deviating_functions"].contains("transfer:"));
+    assert!(report.not_checked.contains(&"NC-SEP41-CONFORMANCE"));
+    assert_eq!(report.not_checked, expected_not_checked(false, true));
+    assert_eq!(report, scan(&bytes, &KnownBadHashes::default()).unwrap());
+
+    // More than two valid sections also merge in order.
+    let third = spec_fn("allowance", &[19, 19], Some(11));
+    let three = module(
+        &[],
+        &[],
+        &[
+            ("contractspecv0", first.as_slice()),
+            ("contractspecv0", second.as_slice()),
+            ("contractspecv0", third.as_slice()),
+        ],
+    );
+    let parsed = parse(&three).unwrap();
+    let names: Vec<String> = scan_core::spec::signatures(&parsed.spec_bodies)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(names, ["transfer", "balance", "symbol", "allowance"]);
+
+    // The entry cap is shared across sections: splitting a flood cannot bypass it.
+    let max = MAX_SPEC_ENTRIES as usize;
+    let half = max / 2;
+    let entries = |n: usize| -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| spec_fn(&format!("f{i}"), &[], None))
+            .collect()
+    };
+    let a = entries(half);
+    let b = entries(max - half);
+    let at_cap = module(
+        &[],
+        &[],
+        &[
+            ("contractspecv0", a.as_slice()),
+            ("contractspecv0", b.as_slice()),
+        ],
+    );
+    let parsed = parse(&at_cap).unwrap();
+    assert_eq!(
+        scan_core::spec::signatures(&parsed.spec_bodies)
+            .unwrap()
+            .len(),
+        max
+    );
+
+    let b_over = entries(max - half + 1);
+    let over = module(
+        &[],
+        &[],
+        &[
+            ("contractspecv0", a.as_slice()),
+            ("contractspecv0", b_over.as_slice()),
+        ],
+    );
+    let parsed = parse(&over).unwrap();
+    assert!(
+        scan_core::spec::signatures(&parsed.spec_bodies).is_none(),
+        "combined entry cap must reject the over-cap split"
+    );
+    let report = scan(&over, &KnownBadHashes::default()).unwrap();
+    assert!(
+        report
+            .indicators
+            .iter()
+            .all(|i| i.code != "S-SEP41-DEVIATION")
+    );
+    assert_eq!(report.not_checked, expected_not_checked(false, true));
+
+    // A section past the section cap cancels the whole claim.
+    let one = spec_fn("f", &[], None);
+    let too_many: Vec<(&str, &[u8])> =
+        std::iter::repeat_n(("contractspecv0", one.as_slice()), MAX_SPEC_SECTIONS + 1).collect();
+    let bytes = module(&[], &[], &too_many);
+    let parsed = parse(&bytes).unwrap();
+    assert_eq!(parsed.spec_bodies.len(), MAX_SPEC_SECTIONS + 1);
+    assert!(scan_core::spec::signatures(&parsed.spec_bodies).is_none());
 }
 
 #[test]

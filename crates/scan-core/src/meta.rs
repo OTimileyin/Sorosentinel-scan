@@ -64,8 +64,9 @@ pub fn parse(body: Option<&[u8]>) -> Option<EnvMetaClaim> {
 }
 
 /// The bytes a claim would be read from, or `None` when the module made more
-/// than one: two `contractenvmetav0` sections assert different protocols, and
-/// picking one would be a guess.
+/// than one. Two `contractenvmetav0` sections can assert conflicting protocols,
+/// and with no rule to choose between them, picking either is a guess. The
+/// conflict is deterministic by omission: no protocol is reported.
 pub fn sole_body(bodies: &[Vec<u8>]) -> Option<&[u8]> {
     match bodies {
         [one] => Some(one),
@@ -270,5 +271,19 @@ mod tests {
                 pre_release: 0
             })
         );
+    }
+
+    #[test]
+    fn conflicting_sections_never_pick_a_side() {
+        let old = entry(0, 19, 3);
+        let current = entry(0, 29, 0);
+        for bodies in [
+            vec![old.clone(), current.clone()],
+            vec![current.clone(), old.clone()],
+            vec![old.clone(), current.clone(), old.clone()],
+        ] {
+            assert!(sole_body(&bodies).is_none());
+            assert!(claim(&bodies).is_none());
+        }
     }
 }

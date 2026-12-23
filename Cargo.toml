@@ -12,9 +12,9 @@ license = "Apache-2.0"
 
 # Exact pins (AGENTS.md §6). Each was at least 14 days old when added.
 [workspace.dependencies]
-wasmparser = { version = "=0.263.0", default-features = false, features = ["std", "validate", "features"] }
+wasmparser = { version = "=0.264.0", default-features = false, features = ["std", "validate", "features"] }
 sha2 = "=0.11.3"
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.154"
 
 [workspace.lints.rust]

@@ -114,40 +114,41 @@ pub struct Sep41Claim {
     pub mismatched: Vec<(String, String, String)>,
 }
 
-/// The one claim a module makes, if it makes exactly one that can be read.
-/// Two sections assert different signatures and cancel out, as in `crate::meta`.
+/// The signatures a module claims, read from every retained `contractspecv0`
+/// body in module order. Multiple sections are merged deterministically; an
+/// empty or oversized body, or one that pushes the combined entry or string
+/// count past its cap, makes the whole claim unreadable.
 pub fn signatures(bodies: &[Vec<u8>]) -> Option<Vec<FunctionSig>> {
-    let [body] = bodies else {
-        return None;
-    };
-    // An oversized body is retained as empty by `crate::parse`, and an empty
-    // section is not a readable claim.
-    if body.is_empty() || body.len() > MAX_SPEC_BYTES {
+    if bodies.is_empty() {
         return None;
     }
-    read_entries(body)
-}
-
-/// Reads the entry sequence and keeps the claimed functions. Anything that
-/// cannot be followed - unknown arm, over-long string, count beyond the
-/// remaining bytes, depth or count past a cap, trailing bytes - is `None`.
-fn read_entries(body: &[u8]) -> Option<Vec<FunctionSig>> {
-    let mut r = Reader {
-        b: body,
-        i: 0,
-        depth: 0,
-        entries: 0,
-        strings: 0,
-    };
     let mut out = Vec::new();
-    while r.i < body.len() {
-        if r.entries >= MAX_SPEC_ENTRIES {
+    let mut entries = 0u32;
+    let mut strings = 0u32;
+    for body in bodies {
+        // An oversized body is retained as empty by `crate::parse`, and an empty
+        // section is not a readable claim.
+        if body.is_empty() || body.len() > MAX_SPEC_BYTES {
             return None;
         }
-        r.entries += 1;
-        if let Some(sig) = r.entry()? {
-            out.push(sig);
+        let mut r = Reader {
+            b: body,
+            i: 0,
+            depth: 0,
+            entries,
+            strings,
+        };
+        while r.i < body.len() {
+            if r.entries >= MAX_SPEC_ENTRIES {
+                return None;
+            }
+            r.entries += 1;
+            if let Some(sig) = r.entry()? {
+                out.push(sig);
+            }
         }
+        entries = r.entries;
+        strings = r.strings;
     }
     Some(out)
 }

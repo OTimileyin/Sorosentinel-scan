@@ -29,18 +29,19 @@ pub const MAX_CONTRACT_META_SECTIONS: usize = 8;
 /// body was 28,056 bytes. This leaves room for a full token spec and stays
 /// well under `MAX_MODULE_BYTES`, so a section can never be retained unbounded.
 pub const MAX_SPEC_BYTES: usize = 64 << 10;
-/// `SCSpecEntry` values read from one body; the same sample peaked at 117.
+/// `SCSpecEntry` values read across all `contractspecv0` sections of one
+/// module; the same sample peaked at 117.
 pub const MAX_SPEC_ENTRIES: u32 = 512;
 /// `SCSpecTypeDef` nesting depth. The same sample peaked at 3; beyond this the
 /// body is not followed at all rather than guessed at.
 pub const MAX_SPEC_DEPTH: u32 = 8;
-/// Strings read from one body, so a nesting-free but endless sequence of empty
-/// arrays cannot make the reader run.
+/// Strings read across all `contractspecv0` sections of one module, so a
+/// nesting-free but endless sequence of empty arrays cannot make the reader run.
 pub const MAX_SPEC_STRINGS: u32 = 20_000;
-/// A spec is only read when exactly this many sections carry it, as with
-/// `MAX_ENV_META_SECTIONS`: two sections claiming different signatures cancel
-/// out instead of one being picked.
-pub const MAX_SPEC_SECTIONS: usize = 2;
+/// Maximum `contractspecv0` sections retained. Valid sections are merged in
+/// module order; extra sections are kept as an empty marker so they cancel the
+/// claim instead of being ignored.
+pub const MAX_SPEC_SECTIONS: usize = 8;
 
 /// Configurable parser resource limits with safe built-in defaults.
 ///

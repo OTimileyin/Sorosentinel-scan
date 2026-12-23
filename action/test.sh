@@ -142,8 +142,10 @@ for step in doc["runs"]["steps"]:
     if "uses" in step:
         continue
     assert "shell" in step and "run" in step, "run step without a shell"
+    assert not re.search(r"\$\{\{\s*inputs", step["run"]), "run must pass inputs via env:, not interpolate them"
 PY
   ok "action.yml parses with PyYAML; every uses: pinned by SHA with a tag comment"
+  ok "action.yml run steps pass inputs via env:, never interpolate expressions"
 elif command -v ruby >/dev/null 2>&1; then
   ruby -ryaml -e '
     doc = YAML.load_file(ARGV[0])
@@ -153,8 +155,13 @@ elif command -v ruby >/dev/null 2>&1; then
       sha = step["uses"].split("@").last.to_s
       raise "unpinned action: #{step["uses"]}" unless sha =~ /\A[0-9a-f]{40}\z/
     end
+    doc["runs"]["steps"].each do |step|
+      next unless step["run"]
+      raise "run interpolates inputs: #{step["run"]}" if step["run"] =~ /\$\{\{\s*inputs/
+    end
   ' "$ACTION_DIR/action.yml" || fail "action.yml failed Ruby/YAML validation"
   ok "action.yml parses with Ruby YAML; every uses: pinned by SHA"
+  ok "action.yml run steps pass inputs via env:, never interpolate expressions"
 else
   fail "no YAML parser available (install python3+PyYAML or ruby) to validate action.yml"
 fi
@@ -389,5 +396,40 @@ set -e
 [ "$status" -eq 2 ] || fail "T10 report without a .path must exit 2, got $status"
 [ ! -f "$TMP/empty.sarif" ] || fail "T10 wrote a SARIF log for a stray report"
 ok "T10 empty results dir: exits 2 with an explanation, no SARIF; a stray report without .path counts as empty"
+
+# ------------------------------------------------------- T11 glob edge cases
+WS="$(new_workspace glob)"
+mkdir -p "$WS/target/a/b"
+printf 'module' > "$WS/target/a/b/c.wasm"
+printf 'module' > "$WS/target/top.wasm"
+printf 'module' > "$WS/target/a/file with spaces.wasm"
+printf 'not wasm' > "$WS/target/a/nonmatch.txt"
+node "$ACTION_DIR/glob.mjs" --root "$WS" --patterns 'target/**/*.wasm' \
+  > "$TMP/t9.out" 2> "$TMP/t9.err" || fail "T11 nested glob failed: $(cat "$TMP/t9.err")"
+[ -z "$(cat "$TMP/t9.err")" ] || fail "T11 nested glob wrote to stderr"
+cat > "$TMP/t9.expected" <<'EOF'
+target/a/b/c.wasm
+target/a/file with spaces.wasm
+target/top.wasm
+EOF
+if ! diff -u "$TMP/t9.expected" "$TMP/t9.out" >/dev/null; then
+  fail "T11 nested glob output mismatch: $(cat "$TMP/t9.out")"
+fi
+ok "T11 glob: nested **/*.wasm matches sorted paths, including spaces"
+
+# Empty directory: no matches, successful exit, empty stdout.
+EMPTY="$(new_workspace globempty)"
+node "$ACTION_DIR/glob.mjs" --root "$EMPTY" --patterns 'target/**/*.wasm' \
+  > "$TMP/t9empty.out" 2> "$TMP/t9empty.err" || fail "T11 empty glob failed: $(cat "$TMP/t9empty.err")"
+[ ! -s "$TMP/t9empty.out" ] || fail "T11 empty directory produced matches"
+[ -z "$(cat "$TMP/t9empty.err")" ] || fail "T11 empty directory wrote to stderr"
+ok "T11 glob: empty directory returns no matches"
+
+# Non-matching glob: no matches, successful exit, empty stdout.
+node "$ACTION_DIR/glob.mjs" --root "$WS" --patterns 'target/**/*.rs' \
+  > "$TMP/t9nomatch.out" 2> "$TMP/t9nomatch.err" || fail "T11 non-match glob failed: $(cat "$TMP/t9nomatch.err")"
+[ ! -s "$TMP/t9nomatch.out" ] || fail "T11 non-matching glob produced matches"
+[ -z "$(cat "$TMP/t9nomatch.err")" ] || fail "T11 non-matching glob wrote to stderr"
+ok "T11 glob: non-matching glob returns no matches"
 
 printf '\nall %d action checks passed\n' "$PASS"

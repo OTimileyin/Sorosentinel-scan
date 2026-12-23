@@ -276,6 +276,25 @@ fn a_module_that_fails_to_parse_is_an_error_not_an_empty_log() {
 }
 
 #[test]
+fn test_sarif_run_properties() {
+    let report = scan_bytes(&module(&[], &["hello"], &[SPEC]));
+    let properties = run(&report)["properties"].clone();
+    assert_eq!(properties["wasm_sha256"], report.wasm_sha256);
+    assert_eq!(properties["ruleset_version"], RULESET_VERSION);
+    assert_eq!(log(&report)["version"], "2.1.0");
+}
+
+#[test]
+fn test_sarif_includes_not_checked() {
+    let report = scan_bytes(&module(&[], &["hello"], &[SPEC]));
+    let properties = run(&report)["properties"].clone();
+    assert_eq!(
+        properties["not_checked"],
+        serde_json::json!(&report.not_checked)
+    );
+}
+
+#[test]
 fn test_all_indicator_codes_have_sarif_metadata() {
     assert!(
         !IndicatorCode::ALL.is_empty(),
