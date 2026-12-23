@@ -64,6 +64,8 @@ pub enum IndicatorCode {
     Sep41Deviation,
     SpecExportMismatch,
     Sep41AdminExports,
+    Sep41NoEvents,
+    UsesPrng,
     KnownBadHash,
 }
 
@@ -80,6 +82,8 @@ impl IndicatorCode {
         Self::Sep41Deviation,
         Self::SpecExportMismatch,
         Self::Sep41AdminExports,
+        Self::Sep41NoEvents,
+        Self::UsesPrng,
         Self::KnownBadHash,
     ];
 
@@ -96,6 +100,8 @@ impl IndicatorCode {
             Self::Sep41Deviation => "S-SEP41-DEVIATION",
             Self::SpecExportMismatch => "S-SPEC-EXPORT-MISMATCH",
             Self::Sep41AdminExports => "S-SEP41-ADMIN-EXPORTS",
+            Self::Sep41NoEvents => "S-SEP41-NO-EVENTS",
+            Self::UsesPrng => "S-USES-PRNG",
             Self::KnownBadHash => "S-KNOWN-BAD-HASH",
         }
     }
@@ -113,6 +119,8 @@ impl IndicatorCode {
             "S-SEP41-DEVIATION" => Some(Self::Sep41Deviation),
             "S-SPEC-EXPORT-MISMATCH" => Some(Self::SpecExportMismatch),
             "S-SEP41-ADMIN-EXPORTS" => Some(Self::Sep41AdminExports),
+            "S-SEP41-NO-EVENTS" => Some(Self::Sep41NoEvents),
+            "S-USES-PRNG" => Some(Self::UsesPrng),
             "S-KNOWN-BAD-HASH" => Some(Self::KnownBadHash),
             _ => None,
         }
@@ -305,7 +313,7 @@ pub fn detect(
         let mut facts = BTreeMap::new();
         facts.insert("prng_imports".to_owned(), prng.join(","));
         out.push(Indicator {
-            code: "S-USES-PRNG",
+            code: IndicatorCode::UsesPrng.as_str(),
             informational: true,
             facts,
         });
@@ -346,7 +354,7 @@ pub fn detect(
             "context.contract_event".to_owned(),
         );
         out.push(Indicator {
-            code: "S-SEP41-NO-EVENTS",
+            code: IndicatorCode::Sep41NoEvents.as_str(),
             informational: true,
             facts,
         });
@@ -365,6 +373,10 @@ pub fn detect(
 /// At most this many deviations are named in one fact; the count is always
 /// reported, so truncating the list never hides how much deviated.
 const DEVIATION_FACT_LIMIT: usize = 3;
+
+/// `ScanReport.json` caps a fact value at 512 characters. Counting bytes is
+/// stricter for non-ASCII type names, never looser.
+const MAX_FACT_BYTES: usize = 512;
 
 /// The observed gap between what the module's own spec says and the SEP-41
 /// interface. Names and signatures only: the contract's behaviour, events and
@@ -414,7 +426,8 @@ fn sep41_indicator(claim: &Sep41Claim) -> Indicator {
 }
 
 /// Joins at most `DEVIATION_FACT_LIMIT` entries and says so, keeping the value
-/// inside the schema's 512-character fact limit.
+/// inside `MAX_FACT_BYTES`. A declared signature is attacker-sized, so three
+/// entries alone can be far longer; a cut value ends in `...`.
 fn bounded_join(items: &[String]) -> String {
     let shown = items
         .iter()
@@ -422,9 +435,21 @@ fn bounded_join(items: &[String]) -> String {
         .cloned()
         .collect::<Vec<_>>();
     let mut s = shown.join("; ");
-    if items.len() > shown.len() {
-        s.push_str(&format!("; ({} more)", items.len() - shown.len()));
+    let suffix = if items.len() > shown.len() {
+        format!("; ({} more)", items.len() - shown.len())
+    } else {
+        String::new()
+    };
+    if s.len() + suffix.len() > MAX_FACT_BYTES {
+        const CUT: &str = "...";
+        let mut end = MAX_FACT_BYTES - suffix.len() - CUT.len();
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push_str(CUT);
     }
+    s.push_str(&suffix);
     s
 }
 

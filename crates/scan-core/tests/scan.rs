@@ -8,6 +8,7 @@ use common::{
     section,
 };
 use scan_core::limits::{
+    MAX_CONTRACT_META_BYTES, MAX_CONTRACT_META_ENTRIES, MAX_CONTRACT_META_SECTIONS,
     MAX_CUSTOM_SECTIONS, MAX_ENV_META_BYTES, MAX_ENV_META_SECTIONS, MAX_MODULE_BYTES,
     MAX_SPEC_BYTES, MAX_SPEC_SECTIONS,
 };
@@ -803,7 +804,18 @@ fn test_not_checked_always_non_empty() {
             "{label}: missing source-code disclosure: {:?}",
             report.not_checked
         );
-        assert_eq!(report.not_checked, NOT_CHECKED.to_vec(), "{label}");
+        let parsed = parse(&bytes).unwrap();
+        let expected = expected_not_checked(
+            !parsed
+                .custom_sections
+                .iter()
+                .any(|s| *s == "contractspecv0"),
+            !parsed
+                .custom_sections
+                .iter()
+                .any(|s| *s == "contractenvmetav0"),
+        );
+        assert_eq!(report.not_checked, expected, "{label}");
 
         let json = serde_json::to_value(&report).unwrap();
         let disclosed = json["not_checked"]
@@ -3333,7 +3345,7 @@ fn test_hidden_wasm_exports_absent_from_spec() {
     assert_eq!(i.facts["wasm_only_names_hex"], "5f70726976617465,6d696e74");
     assert_eq!(i.facts["spec_only_function_count"], "0");
     assert_eq!(scan(&bytes, &known).unwrap(), r);
-    assert_eq!(r.not_checked, NOT_CHECKED);
+    assert_eq!(r.not_checked, expected_not_checked(false, true));
     for customs in [
         vec![],
         vec![("contractspecv0", &b""[..])],
@@ -3394,4 +3406,144 @@ fn export_mismatch_names_are_bounded_encoded_and_order_independent() {
         assert!(!value.contains('<'));
     }
     assert_eq!(i.facts["wasm_only_names_hex"].split(',').count(), 3);
+}
+
+#[test]
+fn test_contractmeta_bounds_and_extraction() {
+    const CONTRACT_METADATA: &str = "contractmetav0";
+
+    fn meta_entry(kind: u32, key: &str, val: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(kind.to_be_bytes());
+        xdr_string(key, &mut b);
+        xdr_string(val, &mut b);
+        b
+    }
+
+    let run = |customs: &[(&str, &[u8])]| {
+        let mut sections: Vec<(&str, &[u8])> = vec![SPEC];
+        sections.extend_from_slice(customs);
+        scan(&module(&[], &["f"], &sections), &KnownBadHashes::default()).unwrap()
+    };
+
+    // A valid stream extracts rssdkver and leaves rsver/cliver to tooling.
+    let valid = [
+        meta_entry(0, "rsver", "1.98.1"),
+        meta_entry(0, "rssdkver", "22.0.4"),
+        meta_entry(0, "cliver", "25.0.0"),
+    ]
+    .concat();
+    let r = run(&[(CONTRACT_METADATA, valid.as_slice())]);
+    assert_eq!(r.claimed_meta.sdk_version.as_deref(), Some("22.0.4"));
+    assert!(r.indicators.is_empty());
+    assert_eq!(r.not_checked, expected_not_checked(false, true));
+    assert_eq!(
+        scan_core::meta::parse_contract_meta(&valid)
+            .unwrap()
+            .sdk_version
+            .as_deref(),
+        Some("22.0.4")
+    );
+    let json = serde_json::to_string(&r).unwrap();
+    assert!(json.contains("\"sdk_version\":\"22.0.4\""), "{json}");
+
+    // Multiple sections form one stream in module order (SEP-0046).
+    let first = meta_entry(0, "rsver", "1.98.1");
+    let second = meta_entry(0, "rssdkver", "23.0.0");
+    assert_eq!(
+        run(&[
+            (CONTRACT_METADATA, first.as_slice()),
+            (CONTRACT_METADATA, second.as_slice())
+        ])
+        .claimed_meta
+        .sdk_version
+        .as_deref(),
+        Some("23.0.0")
+    );
+
+    // Malformed, truncated, contradictory, unsafe, or empty metadata is no claim.
+    let mut truncated = meta_entry(0, "rssdkver", "22.0.4");
+    truncated.pop();
+    let huge_len = {
+        let mut b = 0u32.to_be_bytes().to_vec();
+        b.extend(u32::MAX.to_be_bytes());
+        b
+    };
+    let bad_cases: Vec<Vec<u8>> = vec![
+        meta_entry(1, "rssdkver", "22.0.4"),
+        truncated,
+        huge_len,
+        meta_entry(0, "rssdkver", "\u{202e}22.0.4"),
+        meta_entry(0, "rssdkver", &"v".repeat(65)),
+        meta_entry(0, "rssdkver", ""),
+        [
+            meta_entry(0, "rssdkver", "22.0.4"),
+            meta_entry(0, "rssdkver", "23.0.0"),
+        ]
+        .concat(),
+        Vec::new(),
+    ];
+    for body in &bad_cases {
+        let r = run(&[(CONTRACT_METADATA, body.as_slice())]);
+        assert_eq!(r.claimed_meta.sdk_version, None, "len {}", body.len());
+    }
+
+    // A flood inside the byte cap still hits the entry cap.
+    let mut flood = meta_entry(0, "rssdkver", "22.0.4");
+    for _ in 0..=MAX_CONTRACT_META_ENTRIES {
+        flood.extend(meta_entry(0, "k", ""));
+    }
+    assert!(flood.len() <= MAX_CONTRACT_META_BYTES);
+    assert_eq!(
+        run(&[(CONTRACT_METADATA, flood.as_slice())])
+            .claimed_meta
+            .sdk_version,
+        None
+    );
+
+    // An oversized section is dropped whole and marked empty, not buffered.
+    let mut bomb = meta_entry(0, "rssdkver", "22.0.4");
+    while bomb.len() <= MAX_CONTRACT_META_BYTES {
+        bomb.extend(meta_entry(0, "k", ""));
+    }
+    let bytes = module(&[], &["f"], &[SPEC, (CONTRACT_METADATA, bomb.as_slice())]);
+    assert!(bytes.len() < MAX_MODULE_BYTES);
+    let parsed = parse(&bytes).unwrap();
+    assert_eq!(parsed.contract_meta_bodies, vec![Vec::<u8>::new()]);
+    assert_eq!(
+        scan(&bytes, &KnownBadHashes::default())
+            .unwrap()
+            .claimed_meta
+            .sdk_version,
+        None
+    );
+
+    // More metadata sections than the cap are kept only as empty markers.
+    let one = meta_entry(0, "rssdkver", "22.0.4");
+    let many: Vec<(&str, &[u8])> = std::iter::repeat_n(
+        (CONTRACT_METADATA, one.as_slice()),
+        MAX_CONTRACT_META_SECTIONS + 1,
+    )
+    .collect();
+    let bytes = module(&[], &["f"], &many);
+    let parsed = parse(&bytes).unwrap();
+    assert_eq!(
+        parsed.contract_meta_bodies.len(),
+        MAX_CONTRACT_META_SECTIONS + 1
+    );
+    assert!(
+        parsed
+            .contract_meta_bodies
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+            <= MAX_CONTRACT_META_SECTIONS * MAX_CONTRACT_META_BYTES
+    );
+    assert_eq!(
+        scan(&bytes, &KnownBadHashes::default())
+            .unwrap()
+            .claimed_meta
+            .sdk_version,
+        None
+    );
 }

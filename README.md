@@ -90,6 +90,11 @@ least three SEP-41 interface names. Those optional names are informational;
 their presence does not establish who can call them or how they behave.
 Both findings retain every `not_checked` disclosure and never raise a level alone.
 
+`S-USES-PRNG` names the host pseudo-random functions a module imports.
+`S-SEP41-NO-EVENTS` fires when a module's spec reads as a token claim but the
+module does not import `contract_event`. Both read the import list only and are
+informational.
+
 A module without `S-SEP41-DEVIATION` hasn't been shown to conform. A module that declares nothing token-like is never compared, and neither indicator looks at behaviour, events or what the declared types mean. So `NC-SEP41-CONFORMANCE` stays in `not_checked` even when the indicator fires.
 
 `S-NO-AUTH-CHECK` measures the import list rather than a module's own claims, and it is coarse by the same reasoning: a write can be reached through a cross-contract call, and the signature check can live in the contract being called. It is informational, so it never raises a level on its own, and `NC-AUTH-CHECKS` stays in `not_checked` because auth logic itself is not analyzed.
@@ -219,7 +224,7 @@ item #7, recorded in ADR 0007).
 same byte builders the unit tests use (`crates/scan-core/tests/fuzz_seeds.rs`).
 Real deployed modules reach parser paths that synthetic seeds don't. Drop
 `.wasm` files in `fuzz/seeds/scan/` and `make fuzz` passes that directory to
-every WASM target (`scan`, `parse`, `env_meta`, `spec`). The directory is
+every WASM target (`scan`, `parse`, `env_meta`, `spec`, `meta`). The directory is
 gitignored, so downloaded modules are never committed. Check the license of
 anything you put there.
 

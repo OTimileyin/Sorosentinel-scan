@@ -6,11 +6,26 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 - `feat(scan-cli)`: `--output <path>` writes the report atomically; a failed scan or write leaves no partial file.
 - `feat(scan-cli)`: `--version` prints the crate version and `ruleset_version`.
+- `fix(scan-core)`: the `deviating_functions` fact of `S-SEP41-DEVIATION` stays
+  within the schema's 512-character limit. A declared signature with many
+  inputs could push it to several thousand, which made the report invalid. A
+  cut value ends in `...`; `deviating_function_count` is always complete.
+  `RULESET_VERSION` is `2026.12.5`.
+- `fix(scan-core)`: `S-USES-PRNG` and `S-SEP41-NO-EVENTS`, already emitted since
+  `2026.12.3`, are now in `IndicatorCode` and have SARIF rule metadata. The
+  first reports imports of the host's pseudo-random functions, the second a
+  token-like module that does not import `contract_event`. Both are
+  informational.
 - `feat(scan-cli)`: `--fail-on-indicator` for strict CI gating. The report is
   printed as before, and the exit status is 3 when it lists at least one
   indicator (0 when it lists none); errors still exit 1 and usage errors 2.
   Without the flag the exit status is unchanged. `--help` (or `-h`) alone now
   prints the usage, the flags and the exit statuses on stdout and exits 0.
+- `fix(scan-core)`: parse `contractmetav0` key-value metadata with bounded section,
+  byte, and entry caps, and surface a readable `rssdkver` value as
+  `claimed_meta.sdk_version`. Malformed, oversized, flooded, or contradictory
+  metadata is reported as no claim. `RULESET_VERSION` is `2026.12.4`.
+
 - Code of conduct and changelog.
 - README and CONTRIBUTING: removed dead community links.
 - `feat(scan)`: composite GitHub Action in `action/`. It downloads the named

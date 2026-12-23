@@ -131,6 +131,10 @@ pub const fn rule_metadata(code: IndicatorCode) -> SarifRuleMetadata {
         IndicatorCode::Sep41AdminExports => {
             "Token-like module exports admin or supply-control function names."
         }
+        IndicatorCode::Sep41NoEvents => {
+            "Token-like module does not import the contract_event host function."
+        }
+        IndicatorCode::UsesPrng => "Module imports pseudo-random number host functions.",
         IndicatorCode::KnownBadHash => {
             "Module SHA-256 matches an entry in the caller-supplied known-bad hash list."
         }

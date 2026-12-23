@@ -12,75 +12,22 @@
 //!   metadata on 2026-10-28: every one is exactly 12 bytes with kind 0, and
 //!   `protocol` ranges 21..=29.
 
+use crate::limits::MAX_CONTRACT_META_ENTRIES;
+
 pub const ENV_META_SECTION: &str = "contractenvmetav0";
+
+/// The `contractmetav0` custom section (SEP-0046): a stream of `SCMetaEntry`
+/// values, each a union on `kind` whose only arm 0 is `SCMetaV0 { key, val }`.
+/// Entries are appended with no count or frame, and multiple sections are read
+/// as one stream in module order (an entry never spans sections).
 pub const CONTRACT_META_SECTION: &str = "contractmetav0";
+/// Key under which the Soroban SDK records its version.
+pub const SDK_VERSION_KEY: &str = "rssdkver";
 
+/// The only `SCMetaKind` arm in the pinned XDR.
 const META_V0_KIND: u32 = 0;
-const MAX_META_STRING_BYTES: usize = 64;
-
-struct MetaReader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-
-impl MetaReader<'_> {
-    fn u32(&mut self) -> Option<u32> {
-        let end = self.offset.checked_add(4)?;
-        let bytes = self.bytes.get(self.offset..end)?;
-        self.offset = end;
-        Some(u32::from_be_bytes(bytes.try_into().ok()?))
-    }
-
-    fn string(&mut self) -> Option<String> {
-        let len = self.u32()? as usize;
-        if len > MAX_META_STRING_BYTES {
-            return None;
-        }
-        let end = self.offset.checked_add(len)?;
-        let bytes = self.bytes.get(self.offset..end)?;
-        self.offset = end;
-        let pad = (4 - len % 4) % 4;
-        let end = self.offset.checked_add(pad)?;
-        self.bytes.get(self.offset..end)?;
-        self.offset = end;
-        let value = std::str::from_utf8(bytes).ok()?;
-        Some(value.to_owned())
-    }
-}
-
-/// Reads the sole `rssdkver` claim from the module's `contractmetav0` entries.
-/// The returned string is the module's raw claim; it is not interpreted as a
-/// semantic version and may therefore be reported even when it is malformed.
-pub fn sdk_version(bodies: &[Vec<u8>]) -> Option<String> {
-    let mut found = None;
-    for body in bodies {
-        if body.is_empty() {
-            return None;
-        }
-        let mut reader = MetaReader {
-            bytes: body,
-            offset: 0,
-        };
-        while reader.offset < body.len() {
-            if reader.u32()? != META_V0_KIND {
-                return None;
-            }
-            let key = reader.string()?;
-            let value = reader.string()?;
-            if key == "rssdkver" {
-                // This untrusted string is emitted in a report, so reject
-                // controls and non-ASCII bidi characters rather than rendering them.
-                if !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-                    return None;
-                }
-                if found.replace(value).is_some() {
-                    return None;
-                }
-            }
-        }
-    }
-    found
-}
+/// Schema limit for `claimed_meta.sdk_version`.
+const SDK_VERSION_MAX_BYTES: usize = 64;
 
 /// The only `SCEnvMetaKind` arm in the pinned XDR.
 const INTERFACE_VERSION_KIND: u32 = 0;
@@ -129,6 +76,123 @@ pub fn sole_body(bodies: &[Vec<u8>]) -> Option<&[u8]> {
 /// The one claim a module makes, if it makes exactly one that can be read.
 pub fn claim(bodies: &[Vec<u8>]) -> Option<EnvMetaClaim> {
     parse(sole_body(bodies))
+}
+
+/// What the module claims in `contractmetav0`. `sdk_version` is `None` when no
+/// readable `rssdkver` entry is present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractMetaClaim {
+    pub sdk_version: Option<String>,
+}
+
+/// Reads one `contractmetav0` body. Anything malformed, past the byte cap, or
+/// past the entry cap is `None`: an unreadable claim is dropped, never guessed.
+pub fn parse_contract_meta(body: &[u8]) -> Option<ContractMetaClaim> {
+    let mut entries = 0u32;
+    let mut out = ContractMetaClaim { sdk_version: None };
+    read_contract_meta_into(body, &mut entries, &mut out)?;
+    Some(out)
+}
+
+/// Reads the concatenated metadata stream from all retained sections.
+/// Multiple sections are one stream per SEP-0046; any unreadable section makes
+/// the whole metadata unreadable, so a hostile body cannot be skipped over.
+pub fn contract_meta(bodies: &[Vec<u8>]) -> Option<ContractMetaClaim> {
+    if bodies.is_empty() {
+        return None;
+    }
+    let mut entries = 0u32;
+    let mut out = ContractMetaClaim { sdk_version: None };
+    for body in bodies {
+        read_contract_meta_into(body, &mut entries, &mut out)?;
+    }
+    Some(out)
+}
+
+/// The SDK version a module claims, if its metadata is readable and names it.
+pub fn sdk_version(bodies: &[Vec<u8>]) -> Option<String> {
+    contract_meta(bodies).and_then(|c| c.sdk_version)
+}
+
+fn read_contract_meta_into(
+    body: &[u8],
+    entries: &mut u32,
+    out: &mut ContractMetaClaim,
+) -> Option<()> {
+    // An empty body is either empty metadata or the oversized marker left by
+    // `crate::parse`; both are treated as unreadable so a dropped section
+    // cannot let a later section supply the claim alone.
+    if body.is_empty() {
+        return None;
+    }
+    let mut r = MetaReader { b: body, i: 0 };
+    while r.i < body.len() {
+        *entries = entries.checked_add(1)?;
+        if *entries > MAX_CONTRACT_META_ENTRIES {
+            return None;
+        }
+        if r.u32()? != META_V0_KIND {
+            return None;
+        }
+        let key = r.string()?;
+        let val = r.string()?;
+        let key = std::str::from_utf8(key).ok()?;
+        let val = std::str::from_utf8(val).ok()?;
+        if key == SDK_VERSION_KEY {
+            if !valid_sdk_version(val) {
+                return None;
+            }
+            match &out.sdk_version {
+                // Two entries naming different versions are contradictory.
+                Some(prev) if prev != val => return None,
+                Some(_) => {}
+                None => out.sdk_version = Some(val.to_owned()),
+            }
+        }
+    }
+    Some(())
+}
+
+/// Only printable ASCII no longer than the schema's 64-character field can
+/// reach `claimed_meta.sdk_version` (AGENTS.md §5).
+fn valid_sdk_version(v: &str) -> bool {
+    !v.is_empty() && v.len() <= SDK_VERSION_MAX_BYTES && v.bytes().all(|b| b.is_ascii_graphic())
+}
+
+struct MetaReader<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> MetaReader<'a> {
+    fn u32(&mut self) -> Option<u32> {
+        let end = self.i.checked_add(4)?;
+        if end > self.b.len() {
+            return None;
+        }
+        let n = u32::from_be_bytes(self.b[self.i..end].try_into().ok()?);
+        self.i = end;
+        Some(n)
+    }
+
+    /// A bounded XDR `string<>`: 4-byte big-endian length, bytes, zero padding
+    /// to a 4-byte boundary. Never allocates and never trusts the length past
+    /// the remaining body.
+    fn string(&mut self) -> Option<&'a [u8]> {
+        let len = self.u32()? as usize;
+        let end = self.i.checked_add(len)?;
+        if end > self.b.len() {
+            return None;
+        }
+        let s = &self.b[self.i..end];
+        let pad = (4 - len % 4) % 4;
+        let next = end.checked_add(pad)?;
+        if next > self.b.len() {
+            return None;
+        }
+        self.i = next;
+        Some(s)
+    }
 }
 
 #[cfg(test)]

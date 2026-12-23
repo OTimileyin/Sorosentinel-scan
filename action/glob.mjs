@@ -115,7 +115,6 @@ function isInsideRoot(absolute) {
 }
 
 const found = new Set();
-const warnings = [];
 
 function walk(dir, segments, index, depth) {
   if (depth > options.maxDepth) fail(3, `glob: directory nesting deeper than ${options.maxDepth}`);
@@ -174,5 +173,4 @@ for (const pattern of patterns) {
   walk(root, segments, 0, 0);
 }
 
-for (const warning of warnings) process.stderr.write(`::warning::${warning}\n`);
 for (const file of [...found].sort()) process.stdout.write(`${file}\n`);

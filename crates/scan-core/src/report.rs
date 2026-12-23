@@ -137,6 +137,7 @@ pub fn scan_with_limits(
     let module = parse_with_limits(bytes, limits)?;
     let wasm_sha256 = hex(&Sha256::digest(bytes));
     let claim = crate::meta::claim(&module.env_meta_bodies);
+    let meta = crate::meta::contract_meta(&module.contract_meta_bodies);
     let functions = crate::spec::signatures(&module.spec_bodies);
     let token_like = functions.as_deref().is_some_and(crate::spec::is_token_like);
     let sep41 = functions.as_deref().and_then(crate::spec::sep41_claim);
@@ -160,7 +161,7 @@ pub fn scan_with_limits(
     Ok(ScanReport {
         claimed_meta: ClaimedMeta {
             spec_present,
-            sdk_version: crate::meta::sdk_version(&module.contract_meta_bodies),
+            sdk_version: meta.and_then(|m| m.sdk_version),
             protocol_version: claim.map(|c| c.protocol),
         },
         wasm_sha256,

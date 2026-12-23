@@ -107,6 +107,7 @@ sorosentinel-intel/
 │   ├── intelctl/              # admin CLI: review queue, verdict actions, dispute log (manual process)
 │   ├── intel-fuzz-seeds/      # one-shot: harvest contract WASM from RPC into fuzz seed corpora
 │   ├── gen-alerts/            # rewrite deploy/monitoring/ from internal/monitoring's alert table
+│   ├── snapshot-verify/       # verify a signed snapshot against a pinned key (used by publish-snapshot.sh)
 │   └── wordlint/              # template + blocklist lint (also run in CI)
 │
 ├── internal/
@@ -154,7 +155,7 @@ sorosentinel-intel/
 │   ├── docker/                # Dockerfiles per cmd/
 │   ├── monitoring/            # GENERATED log-metrics.json + alert-policies.json (make gen-alerts)
 │   └── terraform/             # single-cloud IaC (provider TBD)
-├── scripts/                   # sync-docs.sh, local-dev helpers
+├── scripts/                   # sync-docs.sh, publish-snapshot.sh, local-dev helpers
 └── docs/                      # CANONICAL docs (§2.1)
     ├── PRD.md  ARCHITECTURE.md  ARCHITECTURE_ESSENTIALS.md  project_structure.md
     ├── agents/                # core.md + three profiles
